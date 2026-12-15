@@ -1,0 +1,32 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# IDE / Editor
+.vs/
+.vscode/
+.idea/
+*.suo
+*.user
+*.sln.docstates
+*.slnx
+
+# Local tools & reference
+.codegraph/
+_ref/
+
+# OS
+.DS_Store
+Thumbs.db
