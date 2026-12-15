@@ -1,8 +1,8 @@
 # loopfinder — C++ 音频循环点检测库
 
-PyMusicLooper 对齐版的 C++ 循环点检测库，编译为 `libloopfinder.so` / `loopfinder.dll`，通过 C API 或 JNI 供 Android 调用。
+以**听感优先**为目标的 C++ 音频循环点检测库（参考 PyMusicLooper 算法思想并做原生多声道无缝衔接优化），编译为 `libloopfinder.so` / `loopfinder.dll`，通过 C API 或 JNI 供桌面端与 Android 调用。
 
-当前目标是让返回的 Top 候选循环段与 PyMusicLooper 基本一致，同时保留移动端可接受的运行时和少量可调参数。
+核心目标：在移动端可接受的运行时和低内存占用下，自动找到结构自然、响度平顺、立体声接缝零爆音的高质量循环点。
 
 ## 目录结构
 
@@ -11,26 +11,24 @@ loopfinder/
 ├── CMakeLists.txt                  # 顶层构建配置
 ├── include/loopfinder/             # 公共头文件
 │   ├── common.h                    # 数据结构 (PCMData, LoopPoint, STFTResult)
-│   ├── audio_decoder.h             # 音频解码接口 (dr_libs)
-│   ├── stft.h                      # 短时傅里叶变换 (KissFFT)
-│   ├── hpss.h                      # 谐波/打击乐分离
-│   ├── chroma.h                    # Chroma 色度特征提取
+│   ├── audio_decoder.h             # 音频解码接口 (dr_libs / stb_vorbis，保留原始多声道 PCM)
+│   ├── stft.h                      # 帧主序连续内存 STFT (KissFFT + OpenMP)
+│   ├── hpss.h                      # 可选谐波/打击乐分离 (默认关闭)
+│   ├── chroma.h                    # 稀疏 Chroma 色度特征提取 (OpenMP)
 │   ├── beat_detector.h             # 节拍检测 (aubio)
-│   ├── loop_finder.h              # 核心循环查找算法
-│   └── loopfinder_api.h           # C API (FFI / CGo / Python ctypes 友好)
+│   ├── loop_finder.h               # 核心循环查找、听感评分与多声道无缝细化
+│   └── loopfinder_api.h            # 线程安全 C API (FFI / CGo / Python ctypes 友好)
 ├── src/
-│   ...
-│   └── loopfinder_api.cpp         # C API 实现
+│   └── ...
 ├── jni/
-│   └── jni_main.cpp                # JNI 入口点
-└── third_party/                    # 第三方库 (需手动放入)
+│   └── jni_main.cpp                # Android JNI 入口点
+├── test/
+│   └── test_main.cpp               # 桌面端测试 CLI
+└── third_party/                    # 第三方库源码
     ├── dr_wav.h, dr_flac.h, dr_mp3.h
     ├── stb_vorbis.c, stb_vorbis_impl.c
     ├── kiss_fft.h/c, kiss_fftr.h/c, _kiss_fft_guts.h
-    └── aubio/                      # 完整 aubio 源码
-        └── src/
-            ├── config.h            # ← 项目生成的最小配置
-            └── ...                 # 39 个 .c/.h 手动编译
+    └── aubio/                      # aubio 源码（自带 Ooura FFT，零外部依赖）
 ```
 
 ## 第三方库依赖
@@ -40,15 +38,7 @@ loopfinder/
 | **dr_libs** | `dr_wav.h`, `dr_flac.h`, `dr_mp3.h` | https://github.com/mackron/dr_libs |
 | **stb** | `stb_vorbis.c` | https://github.com/nothings/stb |
 | **KissFFT** | `kiss_fft.h/c`, `kiss_fftr.h/c`, `_kiss_fft_guts.h` | https://github.com/mborgerding/kissfft |
-| **aubio** | 完整源码放入 `third_party/aubio/` | https://github.com/aubio/aubio |
-
-aubio 自带 Ooura FFT 后端，零外部依赖。已生成 `config.h` 做最小配置。
-CMakeLists.txt 逐文件列出 19 个 `.c` 源文件编译，不使用 waf。
-
-> 推荐 git submodule:
-> ```bash
-> git submodule add https://github.com/aubio/aubio.git third_party/aubio
-> ```
+| **aubio** | 源码位于 `third_party/aubio/` | https://github.com/aubio/aubio |
 
 ## 构建
 
@@ -56,7 +46,7 @@ CMakeLists.txt 逐文件列出 19 个 `.c` 源文件编译，不使用 waf。
 
 ```bash
 cmake -B build -DBUILD_FOR_ANDROID=OFF -DBUILD_TEST=ON
-cmake --build build
+cmake --build build --config Release
 ```
 
 测试可执行文件:
@@ -68,14 +58,20 @@ build/Release/loopfinder_test.exe path/to/audio.flac
 常用测试参数:
 
 ```bash
-# 关闭 HPSS，观察非谐波分离路径
-build/Release/loopfinder_test.exe path/to/audio.flac --no-hpss
+# 指定返回前 N 个候选（默认 5）
+build/Release/loopfinder_test.exe path/to/audio.flac --top=5
 
-# 调整候选网格密度。数值越小，越允许 off-beat 候选
-build/Release/loopfinder_test.exe path/to/audio.flac --grid=1
+# 调整候选网格步长（默认 4；设为 0 仅使用 aubio 节拍 + 频谱通量瞬态峰值）
+build/Release/loopfinder_test.exe path/to/audio.flac --grid=0
 
-# 关闭局部端点细化（默认半径 6 帧；设为 0 以关闭）
-build/Release/loopfinder_test.exe path/to/audio.flac --refine=0
+# 开启 HPSS 谐波分离（默认关闭）
+build/Release/loopfinder_test.exe path/to/audio.flac --hpss
+
+# 关闭多声道亚帧无缝细化与爆音惩罚（默认开启）
+build/Release/loopfinder_test.exe path/to/audio.flac --no-refine
+
+# 关闭近同分下的时长优先策略（默认开启）
+build/Release/loopfinder_test.exe path/to/audio.flac --no-duration-priority
 ```
 
 ### Android NDK (交叉编译)
@@ -93,15 +89,15 @@ cmake --build build
 
 ## JNI 接口
 
-```java
+```kotlin
 package com.cpu.seamlessloopmobile.jni;
 
 data class LoopPoint(
-    val loopStart: Long,    // 采样点 (相对原始文件)
-    val loopEnd: Long,      // 采样点 (相对原始文件)
+    val loopStart: Long,    // 采样点 (相对原始文件，已完成多声道无缝衔接细化)
+    val loopEnd: Long,      // 采样点 (相对原始文件，已完成多声道无缝衔接细化)
     val noteDiff: Float,    // 音符距离
-    val loudnessDiff: Float,// 响度差异
-    val score: Float        // 余弦相似度评分
+    val loudnessDiff: Float,// A 加权峰值响度差异 (dB)
+    val score: Float        // 综合听感评分 [0, 1]
 )
 
 class NativeAudio {
@@ -109,55 +105,36 @@ class NativeAudio {
 }
 ```
 
-JNI 函数签名:
-```
-Java_com_cpu_seamlessloopmobile_jni_NativeAudio_analyzeLoopPoints(
-    JNIEnv* env, jclass, jstring filePath, jint topN
-) -> jobjectArray (LoopPoint[])
-```
+- 解码失败或参数非法时抛出 `RuntimeException` / `IllegalArgumentException`。
+- 正常分析但未找到合适循环点时返回空数组 `emptyArray()`。
 
 ## 算法流水线
 
 ```
-音频文件
-    ↓ dr_libs 解码
-PCM float32 单声道
-    ↓ 归一化 + librosa-like trim (top_db=40, frame=2048, hop=512)
-    ↓ centered STFT (KissFFT, periodic Hann, n_fft=2048, hop=512)
+音频文件 (支持 Windows UTF-8 路径)
+    ↓ dr_libs / stb_vorbis 解码
+原始多声道 PCM (保留用于最终衔接细化) + 单声道归一化/静音裁剪 (top_db=40)
+    ↓ 帧主序连续内存 STFT (KissFFT + OpenMP, n_fft=2048, hop=512)
 功率谱 (|S|²)
-    ↓ 可选 HPSS 谐波分离 (默认开启)
-谐波谱/原始功率谱 → librosa-like Chroma filterbank
-功率谱 → perceptual_weighting-like dB → power_to_db(ref=median)
-原始信号 → aubio 节拍检测 (Ooura FFT, 无外部依赖)
-    ↓ beat + 稀疏 fallback grid (默认 4 帧)
-候选对枚举
-    ↓ 动态音符阈值 + 响度差阈值
-余弦相似度打分
+    ├─→ 稀疏 Chroma filterbank (OpenMP, L∞ 归一化)
+    ├─→ 真正的 A 加权响度特征 (1D 帧峰值 dB + 1D 能量前缀和，无 2D powerDB 内存开销)
+    └─→ 频谱通量瞬态峰值 ∪ aubio 节拍检测 ∪ 稀疏网格 (默认 step=4)
     ↓
-帧索引 → 采样点 → nearest zero crossing → +trim 偏移
+候选对枚举 (动态 Chroma 距离阈值 0.0875 + A 加权响度差 <= 3.5 dB，无结果时自动放宽兜底)
     ↓
-Top N 返回
+听感综合评分 (OpenMP 并行)
+    ├─ 前后向几何加权 Chroma 余弦相似度 (边界窗口 >=25% 不误补 0)
+    ├─ 200ms 边界响度跳变惩罚
+    ├─ 双向连续性混合 (0.97 * max + 0.03 * min)
+    └─ 1.0s 宏观跨边界响度断崖惩罚 (防高潮接安静前奏)
+    ↓
+原始多声道无缝衔接细化 (Top 候选)
+    ├─ Stage 1: FFT 归一化互相关亚帧相位对齐 (±1 hop)
+    ├─ Stage 2: 多声道联合最小二阶差分曲率 + 波形延续误差搜索 (±5ms)
+    └─ Stage 3: 残余爆音检测与惩罚 (对比局部 64 样本自然曲率 P95)
+    ↓
+±50ms 样本级邻域去重 (O(N) 空间网格) → 近同分时长优先 (容差 1e-4) → Top N 返回
 ```
-
-## PyMusicLooper 对齐策略
-
-已对齐或近似对齐:
-
-- trim 使用 librosa.effects.trim 的默认尺度。
-- STFT 使用 centered frame 坐标，frame 到 sample 的映射与 librosa 接近。
-- Chroma 使用接近 `librosa.filters.chroma` 的高斯 filterbank、octave weighting 和 frame-wise infinity norm。
-- 响度门限使用接近 `librosa.perceptual_weighting` + `power_to_db(ref=median)` 的流程。
-- 候选 note threshold 使用 PyMusicLooper 的动态阈值: `0.0875 * norm(chroma[:, loop_end])`。
-- score 使用前后窗口的 chroma cosine similarity 和几何权重。
-
-有意保留的差异:
-
-- PyMusicLooper 使用 librosa beat/PLP；loopfinder 使用 aubio beat，再叠加 fallback grid。默认 `candidateFrameStep=4`，让默认 Top 候选更稳定；`--grid=2` 可用于诊断/覆盖落在 4 帧网格之间的 PyMusicLooper 候选帧，`--grid=1` 会允许更多 off-beat 候选但候选量更大、剪枝更不稳定。
-- HPSS 默认开启。批量测试中 HPSS on/off 的分数都接近，但 HPSS on 的 Top5 更稳；可通过 `LoopFinder::Config::useHPSS=false` 或测试参数 `--no-hpss` 关闭。
-- PyMusicLooper 会对几乎同分的候选优先选择更长循环段；loopfinder 默认开启 `prioritizeDuration`，可用 `--no-duration-priority` 或 `LoopFinder::Config::prioritizeDuration=false` 关闭。
-- loopfinder 默认对 Top50 候选做局部端点细化（`endpointRefineRadius=6`，在候选 beat 帧周围 ±6 帧搜索更优 chroma 相似度位置以微调端点）。可通过 `--refine=0` 或 `LoopFinder::Config::endpointRefineRadius=0` 关闭。PyMusicLooper 无此步骤。
-- 端点细化后会对相近候选做 NMS 去重（起止帧均在 12 帧内视作同一簇），避免同一循环点的微小变体挤占 TopN。
-
 
 ## 未实现 / 不承担
 

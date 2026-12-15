@@ -3,492 +3,780 @@
 #include "loopfinder/chroma.h"
 #include "loopfinder/hpss.h"
 #include "loopfinder/stft.h"
+#include "kiss_fftr.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <numeric>
+#include <unordered_map>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #ifdef LOOPFINDER_DEBUG
 #define LF_LOG(fmt, ...) fprintf(stderr, fmt "\n", ##__VA_ARGS__)
-#else
-#define LF_LOG(fmt, ...) ((void)0)
-#endif
-
 #define LF_PERF(step, ms) \
     fprintf(stderr, "[loopfinder] %s: %lld ms\n", step, (long long)(ms))
+#else
+#define LF_LOG(fmt, ...) ((void)0)
+#define LF_PERF(step, ms) ((void)0)
+#endif
 
 namespace loopfinder {
 
-static int nearestZeroCrossing(const float* audio, int totalSamples, int rate, int sampleIdx) {
-    int windowSize = std::max(1, rate / 100);
-    int offset = windowSize / 2;
+namespace {
 
-    int negOffset = std::max(0, sampleIdx - offset);
-    int posOffset = std::min(totalSamples, sampleIdx + offset);
-    int winLen = posOffset - negOffset;
-    if (winLen <= 0) return sampleIdx;
+// Perceptual scoring & anti-crackle constants
+constexpr float kBoundaryLoudnessWindowSec   = 0.20f;
+constexpr float kBoundaryLoudnessPenaltyCap  = 0.08f;
+constexpr float kBoundaryLoudnessRefDb       = 3.5f;
 
-    int offsetCorr = (sampleIdx - offset < 0) ? std::abs(sampleIdx - offset) : 0;
+constexpr float kMacroLoudnessWindowSec      = 1.0f;
+constexpr float kMacroLoudnessPenaltyCap     = 0.12f;
+constexpr float kMacroLoudnessRefDb          = 5.0f;
 
-    std::vector<float> oneDist(winLen, 0.0f);
-    float prev = 2.0f;
+constexpr float kBidirectionalBlendWeight    = 0.03f;
 
-    for (int i = 0; i < winLen; ++i) {
-        float val = audio[negOffset + i];
-        float fdist = std::abs(val);
+constexpr float kCracklePenaltyCap           = 0.05f;
+constexpr float kCrackleRefExcess            = 0.15f;
+constexpr int   kCrackleContextSamples       = 64;
 
-        if (prev * val > 0.0f)
-            fdist += 0.4f;
-        else if (prev > 0.0f)
-            fdist += 0.1f;
+constexpr float kDedupProximitySec           = 0.05f;
 
-        prev = val;
-        oneDist[i] = fdist;
-    }
+int nextPow2(int n) {
+    int p = 1;
+    while (p < n) p <<= 1;
+    return p;
+}
 
-    int bestIdx = 0;
-    float minDist = 1e30f;
+// Compute mean A-weighted loudness (dB) over [start, end) using O(1) prefix sum.
+bool windowMeanDb(const std::vector<double>& csum, int start, int end, float& outDb) {
+    int n = static_cast<int>(csum.size()) - 1;
+    start = std::max(0, std::min(n, start));
+    end   = std::max(start, std::min(n, end));
+    if (end <= start) return false;
+    double meanEnergy = (csum[static_cast<size_t>(end)] - csum[static_cast<size_t>(start)])
+                        / static_cast<double>(end - start);
+    outDb = static_cast<float>(10.0 * std::log10(std::max(meanEnergy, 1e-20)));
+    return true;
+}
 
-    for (int i = 0; i < winLen; ++i) {
-        float dist = oneDist[i];
-        dist += 0.1f * std::abs(i - offset + offsetCorr) / static_cast<float>(windowSize / 2);
-        if (dist < minDist) {
-            minDist = dist;
-            bestIdx = i;
+float boundaryLoudnessDiffDb(int b1, int b2, const std::vector<double>& csum,
+                             int windowFrames, bool useLookahead, float fallbackDb) {
+    int n = static_cast<int>(csum.size()) - 1;
+    int minAvail = std::max(1, windowFrames / 2);
+
+    bool hasPost = false;
+    float dPost = 0.0f;
+    if ((n - b2) >= minAvail && (n - b1) >= minAvail) {
+        float l1 = 0.0f, l2 = 0.0f;
+        if (windowMeanDb(csum, b1, b1 + windowFrames, l1) &&
+            windowMeanDb(csum, b2, b2 + windowFrames, l2)) {
+            dPost = std::abs(l1 - l2);
+            hasPost = true;
         }
     }
 
-    if (minDist > 0.2f) return sampleIdx;
-    return sampleIdx + bestIdx - offset + offsetCorr;
+    bool hasPre = false;
+    float dPre = 0.0f;
+    if (b1 >= minAvail && b2 >= minAvail) {
+        float l1 = 0.0f, l2 = 0.0f;
+        if (windowMeanDb(csum, b1 - windowFrames, b1, l1) &&
+            windowMeanDb(csum, b2 - windowFrames, b2, l2)) {
+            dPre = std::abs(l1 - l2);
+            hasPre = true;
+        }
+    }
+
+    if (useLookahead) {
+        if (hasPost) return dPost;
+        if (hasPre)  return dPre;
+    } else {
+        if (hasPre)  return dPre;
+        if (hasPost) return dPost;
+    }
+    return fallbackDb;
 }
+
+float quadraticBoundedPenalty(float val, float maxPenalty, float refVal) {
+    float ratio = std::min(1.0f, std::max(0.0f, val) / refVal);
+    return maxPenalty * ratio * ratio;
+}
+
+// Macroscopic (~1 s) across-boundary loudness cliff at b2 -> b1.
+// Takes min(|L(b2-W..b2) - L(b1..b1+W)|, |L(b2..b2+W) - L(b1..b1+W)|)
+// so fade-outs and synchronized drops are not penalized, while loud-body -> quiet-intro cliffs are.
+float macroLoudnessCliffDb(int b1, int b2, const std::vector<double>& csum, int windowFrames) {
+    int n = static_cast<int>(csum.size()) - 1;
+    int minAvail = std::max(1, windowFrames / 2);
+    if ((n - b1) < minAvail || b2 < minAvail) return 0.0f;
+
+    float lStartPost = 0.0f, lEndPre = 0.0f;
+    if (!windowMeanDb(csum, b1, b1 + windowFrames, lStartPost) ||
+        !windowMeanDb(csum, b2 - windowFrames, b2, lEndPre)) {
+        return 0.0f;
+    }
+
+    float dCross = std::abs(lEndPre - lStartPost);
+    if ((n - b2) >= minAvail) {
+        float lEndPost = 0.0f;
+        if (windowMeanDb(csum, b2, b2 + windowFrames, lEndPost)) {
+            return std::min(dCross, std::abs(lEndPost - lStartPost));
+        }
+    }
+    return dCross;
+}
+
+// Compute spectral-flux onset peak frames directly from frame-major power spectrum.
+void detectSpectralFluxOnsets(const float* powerSpec, int numFreqBins, int numFrames,
+                              int minGapFrames, std::vector<int>& outFrames) {
+    if (!powerSpec || numFreqBins <= 1 || numFrames < 4) return;
+
+    std::vector<float> flux(static_cast<size_t>(numFrames), 0.0f);
+    std::vector<float> prevLog(static_cast<size_t>(numFreqBins), 0.0f);
+
+    for (int k = 1; k < numFreqBins; ++k)
+        prevLog[static_cast<size_t>(k)] = std::log1p(powerSpec[k]);
+
+    for (int t = 1; t < numFrames; ++t) {
+        const float* cur = powerSpec + static_cast<size_t>(t) * numFreqBins;
+        float sum = 0.0f;
+        for (int k = 1; k < numFreqBins; ++k) {
+            float v = std::log1p(cur[k]);
+            float diff = v - prevLog[static_cast<size_t>(k)];
+            if (diff > 0.0f) sum += diff;
+            prevLog[static_cast<size_t>(k)] = v;
+        }
+        flux[static_cast<size_t>(t)] = sum;
+    }
+
+    // Prefix sums for fast adaptive local mean & variance (~1s window -> radius 20 frames)
+    std::vector<double> csum(static_cast<size_t>(numFrames) + 1, 0.0);
+    std::vector<double> csum2(static_cast<size_t>(numFrames) + 1, 0.0);
+    for (int t = 0; t < numFrames; ++t) {
+        double v = flux[static_cast<size_t>(t)];
+        csum[static_cast<size_t>(t) + 1]  = csum[static_cast<size_t>(t)] + v;
+        csum2[static_cast<size_t>(t) + 1] = csum2[static_cast<size_t>(t)] + v * v;
+    }
+
+    constexpr int kRadius = 20;
+    int lastPicked = -minGapFrames;
+    for (int t = 2; t < numFrames - 2; ++t) {
+        float v = flux[static_cast<size_t>(t)];
+        if (v < flux[static_cast<size_t>(t - 1)] || v <= flux[static_cast<size_t>(t + 1)])
+            continue;
+        if (v < flux[static_cast<size_t>(t - 2)] || v < flux[static_cast<size_t>(t + 2)])
+            continue;
+
+        int lo = std::max(0, t - kRadius);
+        int hi = std::min(numFrames, t + kRadius + 1);
+        double cnt = static_cast<double>(hi - lo);
+        double mean = (csum[static_cast<size_t>(hi)] - csum[static_cast<size_t>(lo)]) / cnt;
+        double var  = (csum2[static_cast<size_t>(hi)] - csum2[static_cast<size_t>(lo)]) / cnt - mean * mean;
+        double stdDev = std::sqrt(std::max(0.0, var));
+
+        if (v > static_cast<float>(mean + 0.6 * stdDev) && (t - lastPicked) >= minGapFrames) {
+            outFrames.push_back(t);
+            lastPicked = t;
+        }
+    }
+}
+
+// ---- Multi-channel sample-level transition refinement & crackle detection ----
+
+float transitionDiscontinuityCost(const float* audio, int channels, int64_t s, int64_t e) {
+    float worst = 0.0f;
+    const float* fm2  = audio + (e - 2) * channels;
+    const float* fm1  = audio + (e - 1) * channels;
+    const float* fe   = audio + e * channels;
+    const float* fsm1 = audio + (s - 1) * channels;
+    const float* f0   = audio + s * channels;
+    const float* fp1  = audio + (s + 1) * channels;
+
+    for (int c = 0; c < channels; ++c) {
+        float d2L  = std::abs(f0[c] - 2.0f * fm1[c] + fm2[c]);
+        float d2R  = std::abs(fp1[c] - 2.0f * f0[c] + fm1[c]);
+        float d2   = std::max(d2L, d2R);
+        float cont = 0.5f * (std::abs(f0[c] - fe[c]) + std::abs(fsm1[c] - fm1[c]));
+        float val  = d2 + cont;
+        if (val > worst) worst = val;
+    }
+    return worst;
+}
+
+void refinePairJoint(const float* audio, int64_t nFrames, int channels,
+                     int64_t sInit, int64_t eInit,
+                     int64_t sAnchor, int64_t eAnchor,
+                     int radius, int maxRelDrift,
+                     int64_t& outS, int64_t& outE) {
+    int64_t bestS = sInit;
+    int64_t bestE = eInit;
+    float bestCost = 1e9f;
+
+    if (bestE >= 2 && bestS >= 1 && bestS + 1 < nFrames && bestE < nFrames) {
+        bestCost = transitionDiscontinuityCost(audio, channels, bestS, bestE);
+    }
+
+    // 1. Equal-duration joint sweep preserving exact loop period
+    int64_t kLo = std::max<int64_t>({-radius, 1 - sInit, 2 - eInit});
+    int64_t kHi = std::min<int64_t>({radius, (nFrames - 2) - sInit, (nFrames - 1) - eInit});
+    float denomR = static_cast<float>(std::max(1, radius));
+
+    for (int64_t k = kLo; k <= kHi; ++k) {
+        int64_t s = sInit + k;
+        int64_t e = eInit + k;
+        if (e <= s) continue;
+        float cost = transitionDiscontinuityCost(audio, channels, s, e);
+        cost += 1e-4f * static_cast<float>(std::abs(s - sAnchor) + std::abs(e - eAnchor)) / denomR;
+        if (cost < bestCost) {
+            bestCost = cost;
+            bestS = s;
+            bestE = e;
+        }
+    }
+
+    // 2. If noticeable discontinuity remains, allow bounded relative adjustment
+    if (bestCost > 0.01f) {
+        int64_t sLo = std::max<int64_t>(1, sInit - radius);
+        int64_t sHi = std::min<int64_t>(nFrames - 2, sInit + radius);
+        int64_t eLoGlobal = std::max<int64_t>(2, eInit - radius);
+        int64_t eHiGlobal = std::min<int64_t>(nFrames - 1, eInit + radius);
+        int64_t baseDur = eInit - sInit;
+        float denomD = static_cast<float>(std::max(1, maxRelDrift));
+
+        int64_t coarseS = bestS;
+        int64_t coarseE = bestE;
+        float coarseCost = bestCost;
+
+        for (int64_t s = sLo; s <= sHi; s += 4) {
+            int64_t eLo = std::max({eLoGlobal, s + baseDur - maxRelDrift, s + 1});
+            int64_t eHi = std::min(eHiGlobal, s + baseDur + maxRelDrift);
+            for (int64_t e = eLo; e <= eHi; e += 4) {
+                float cost = transitionDiscontinuityCost(audio, channels, s, e);
+                cost += 2e-3f * static_cast<float>(std::abs((e - s) - baseDur)) / denomD;
+                if (cost < coarseCost) {
+                    coarseCost = cost;
+                    coarseS = s;
+                    coarseE = e;
+                }
+            }
+        }
+
+        int64_t fsLo = std::max(sLo, coarseS - 4);
+        int64_t fsHi = std::min(sHi, coarseS + 4);
+        int64_t feLo = std::max(eLoGlobal, coarseE - 4);
+        int64_t feHi = std::min(eHiGlobal, coarseE + 4);
+        for (int64_t s = fsLo; s <= fsHi; ++s) {
+            for (int64_t e = feLo; e <= feHi; ++e) {
+                if (e <= s || std::abs((e - s) - baseDur) > maxRelDrift) continue;
+                float cost = transitionDiscontinuityCost(audio, channels, s, e);
+                cost += 2e-3f * static_cast<float>(std::abs((e - s) - baseDur)) / denomD;
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    bestS = s;
+                    bestE = e;
+                }
+            }
+        }
+    }
+
+    outS = bestS;
+    outE = bestE;
+}
+
+void refineLoopTransition(const float* audio, int64_t nFrames, int channels,
+                          int sampleRate, int64_t startSample, int64_t endSample,
+                          int64_t& outStart, int64_t& outEnd) {
+    if (!audio || nFrames < 4 || channels <= 0) {
+        outStart = std::max<int64_t>(0, std::min(startSample, std::max<int64_t>(0, nFrames - 1)));
+        outEnd   = std::max<int64_t>(0, std::min(endSample, std::max<int64_t>(0, nFrames - 1)));
+        return;
+    }
+
+    int64_t s0 = std::min(std::max<int64_t>(1, startSample), nFrames - 2);
+    int64_t e0 = std::min(std::max<int64_t>(2, endSample), nFrames - 1);
+    if (e0 <= s0) {
+        outStart = s0;
+        outEnd   = e0;
+        return;
+    }
+
+    // Stage 1: sub-frame waveform phase alignment via FFT cross-correlation (+/- 1 STFT hop)
+    int maxLag = std::min(512, std::max(1, sampleRate / 80));
+    int64_t halfWin64 = std::min<int64_t>({
+        512, s0, nFrames - s0, e0 - maxLag, nFrames - e0 - maxLag
+    });
+    int64_t eAligned = e0;
+
+    if (halfWin64 >= 128) {
+        int halfWin = static_cast<int>(halfWin64);
+        int tplLen  = 2 * halfWin;
+        int srcLen  = 2 * (halfWin + maxLag);
+        int nFFT    = nextPow2(srcLen + tplLen - 1);
+        int nBins   = nFFT / 2 + 1;
+
+        std::vector<float> tpl(static_cast<size_t>(nFFT), 0.0f);
+        std::vector<float> src(static_cast<size_t>(nFFT), 0.0f);
+
+        const float invCh = 1.0f / static_cast<float>(channels);
+        double tplMean = 0.0;
+        for (int i = 0; i < tplLen; ++i) {
+            const float* f = audio + (s0 - halfWin + i) * channels;
+            float sum = 0.0f;
+            for (int c = 0; c < channels; ++c) sum += f[c];
+            float v = sum * invCh;
+            tpl[static_cast<size_t>(i)] = v;
+            tplMean += v;
+        }
+        tplMean /= tplLen;
+
+        double tplNormSq = 0.0;
+        for (int i = 0; i < tplLen; ++i) {
+            tpl[static_cast<size_t>(i)] -= static_cast<float>(tplMean);
+            double v = tpl[static_cast<size_t>(i)];
+            tplNormSq += v * v;
+        }
+        double tplNorm = std::sqrt(tplNormSq);
+
+        if (tplNorm > 1e-6) {
+            std::vector<double> srcSq(static_cast<size_t>(srcLen) + 1, 0.0);
+            for (int i = 0; i < srcLen; ++i) {
+                const float* f = audio + (e0 - halfWin - maxLag + i) * channels;
+                float sum = 0.0f;
+                for (int c = 0; c < channels; ++c) sum += f[c];
+                float v = sum * invCh;
+                src[static_cast<size_t>(i)] = v;
+                srcSq[static_cast<size_t>(i) + 1] = srcSq[static_cast<size_t>(i)] + static_cast<double>(v) * v;
+            }
+
+            kiss_fftr_cfg fwd = kiss_fftr_alloc(nFFT, 0, nullptr, nullptr);
+            kiss_fftr_cfg inv = kiss_fftr_alloc(nFFT, 1, nullptr, nullptr);
+            if (fwd && inv) {
+                std::vector<kiss_fft_cpx> fSrc(static_cast<size_t>(nBins));
+                std::vector<kiss_fft_cpx> fTpl(static_cast<size_t>(nBins));
+                std::vector<kiss_fft_cpx> fProd(static_cast<size_t>(nBins));
+                std::vector<float> cc(static_cast<size_t>(nFFT));
+
+                kiss_fftr(fwd, src.data(), fSrc.data());
+                kiss_fftr(fwd, tpl.data(), fTpl.data());
+
+                for (int k = 0; k < nBins; ++k) {
+                    // fSrc * conj(fTpl)
+                    fProd[static_cast<size_t>(k)].r =
+                        fSrc[static_cast<size_t>(k)].r * fTpl[static_cast<size_t>(k)].r +
+                        fSrc[static_cast<size_t>(k)].i * fTpl[static_cast<size_t>(k)].i;
+                    fProd[static_cast<size_t>(k)].i =
+                        fSrc[static_cast<size_t>(k)].i * fTpl[static_cast<size_t>(k)].r -
+                        fSrc[static_cast<size_t>(k)].r * fTpl[static_cast<size_t>(k)].i;
+                }
+                kiss_fftri(inv, fProd.data(), cc.data());
+
+                int numLags = 2 * maxLag + 1;
+                double invNFFT = 1.0 / static_cast<double>(nFFT);
+                int bestIdx = maxLag;
+                double bestCorr = -2.0;
+
+                for (int idx = 0; idx < numLags; ++idx) {
+                    double energy = std::max(
+                        srcSq[static_cast<size_t>(tplLen + idx)] - srcSq[static_cast<size_t>(idx)],
+                        1e-12);
+                    double corr = (static_cast<double>(cc[static_cast<size_t>(idx)]) * invNFFT)
+                                  / (tplNorm * std::sqrt(energy));
+                    if (corr > bestCorr) {
+                        bestCorr = corr;
+                        bestIdx = idx;
+                    }
+                }
+
+                if (bestCorr >= 0.5) {
+                    int lag = bestIdx - maxLag;
+                    if (e0 + lag > s0) eAligned = e0 + lag;
+                }
+            }
+            if (fwd) kiss_fftr_free(fwd);
+            if (inv) kiss_fftr_free(inv);
+        }
+    }
+
+    // Stage 2: joint multi-channel minimum-crackle transition search (+/- 5 ms, +/- 3 ms max relative drift)
+    int radius = std::max(1, sampleRate / 200);
+    int maxRelDrift = std::max(1, (3 * sampleRate) / 1000);
+    refinePairJoint(audio, nFrames, channels, s0, eAligned, s0, e0, radius, maxRelDrift,
+                    outStart, outEnd);
+}
+
+// Measures peak-normalized excess 2nd-order finite-difference impulse at the transition
+// above the local 95th-percentile natural curvature across all channels.
+float transitionCrackleExcess(const float* audio, int64_t nFrames, int channels,
+                              float peak, int64_t loopStart, int64_t loopEnd) {
+    if (!audio || channels <= 0 || peak <= 1e-8f ||
+        loopEnd < 2 || loopStart < 1 || loopStart + 1 >= nFrames || loopEnd >= nFrames) {
+        return 0.0f;
+    }
+
+    const float invPeak = 1.0f / peak;
+    const int64_t e0 = std::max<int64_t>(0, loopEnd - kCrackleContextSamples);
+    const int64_t s1 = std::min<int64_t>(nFrames, loopStart + kCrackleContextSamples);
+
+    float maxExcess = 0.0f;
+    std::vector<float> natVals;
+    natVals.reserve(static_cast<size_t>(kCrackleContextSamples) * 2);
+
+    for (int c = 0; c < channels; ++c) {
+        float ym2  = audio[(loopEnd - 2) * channels + c];
+        float ym1  = audio[(loopEnd - 1) * channels + c];
+        float y0   = audio[loopStart * channels + c];
+        float yp1  = audio[(loopStart + 1) * channels + c];
+        float d2L  = std::abs(y0 - 2.0f * ym1 + ym2) * invPeak;
+        float d2R  = std::abs(yp1 - 2.0f * y0 + ym1) * invPeak;
+        float d2Tr = std::max(d2L, d2R);
+
+        natVals.clear();
+        for (int64_t i = e0; i + 2 < loopEnd; ++i) {
+            float a = audio[i * channels + c];
+            float b = audio[(i + 1) * channels + c];
+            float d = audio[(i + 2) * channels + c];
+            natVals.push_back(std::abs(d - 2.0f * b + a) * invPeak);
+        }
+        for (int64_t i = loopStart; i + 2 < s1; ++i) {
+            float a = audio[i * channels + c];
+            float b = audio[(i + 1) * channels + c];
+            float d = audio[(i + 2) * channels + c];
+            natVals.push_back(std::abs(d - 2.0f * b + a) * invPeak);
+        }
+
+        float natP95 = 0.0f;
+        if (!natVals.empty()) {
+            size_t idx95 = std::min(natVals.size() - 1,
+                                    static_cast<size_t>(0.95 * static_cast<double>(natVals.size() - 1)));
+            std::nth_element(natVals.begin(), natVals.begin() + idx95, natVals.end());
+            natP95 = natVals[idx95];
+        }
+        float excess = d2Tr - natP95;
+        if (excess > maxExcess) maxExcess = excess;
+    }
+    return maxExcess;
+}
+
+// O(N) 2D spatial grid deduplication on score-sorted candidates.
+void deduplicateSamplePairs(std::vector<LoopPoint>& pairs, int64_t toleranceSamples) {
+    if (pairs.size() <= 1) return;
+    if (toleranceSamples <= 0) toleranceSamples = 1;
+
+    struct CellKey {
+        int64_t bx;
+        int64_t by;
+        bool operator==(const CellKey& o) const { return bx == o.bx && by == o.by; }
+    };
+    struct CellHash {
+        size_t operator()(const CellKey& k) const {
+            size_t h1 = std::hash<int64_t>{}(k.bx);
+            size_t h2 = std::hash<int64_t>{}(k.by);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
+    std::unordered_map<CellKey, std::vector<std::pair<int64_t, int64_t>>, CellHash> grid;
+    std::vector<LoopPoint> kept;
+    kept.reserve(pairs.size());
+
+    for (const auto& lp : pairs) {
+        int64_t bx = lp.loopStart / toleranceSamples;
+        int64_t by = lp.loopEnd / toleranceSamples;
+        bool isDup = false;
+        for (int64_t dx = -1; dx <= 1 && !isDup; ++dx) {
+            for (int64_t dy = -1; dy <= 1 && !isDup; ++dy) {
+                auto it = grid.find({bx + dx, by + dy});
+                if (it == grid.end()) continue;
+                for (const auto& p : it->second) {
+                    if (std::abs(lp.loopStart - p.first) <= toleranceSamples &&
+                        std::abs(lp.loopEnd - p.second) <= toleranceSamples) {
+                        isDup = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!isDup) {
+            grid[{bx, by}].push_back({lp.loopStart, lp.loopEnd});
+            kept.push_back(lp);
+        }
+    }
+    pairs = std::move(kept);
+}
+
+} // namespace
 
 // ---- Utility functions ----
 
-float LoopFinder::cosineSimilarity(const float* a, const float* b, int len) {
-    float dot = 0.0f, normA = 0.0f, normB = 0.0f;
-    for (int i = 0; i < len; ++i) {
-        dot   += a[i] * b[i];
-        normA += a[i] * a[i];
-        normB += b[i] * b[i];
-    }
-    float denom = std::sqrt(normA) * std::sqrt(normB);
-    return (denom > 1e-10f) ? (dot / denom) : 0.95f;
-}
-
-float LoopFinder::dotProduct(const float* a, const float* b, int len) {
+float LoopFinder::dotProduct12(const float* a, const float* b) {
     float dot = 0.0f;
-    for (int i = 0; i < len; ++i) dot += a[i] * b[i];
+    for (int i = 0; i < 12; ++i) dot += a[i] * b[i];
     return std::max(0.0f, dot);
 }
 
-float LoopFinder::vectorNorm(const float* v, int len) {
+float LoopFinder::vectorNorm12(const float* v) {
     float sum = 0.0f;
-    for (int i = 0; i < len; ++i)
-        sum += v[i] * v[i];
+    for (int i = 0; i < 12; ++i) sum += v[i] * v[i];
     return std::sqrt(sum);
 }
 
 void LoopFinder::geometricWeights(int len, float* weights, float start, float stop) {
     if (len <= 0) return;
     if (len == 1) { weights[0] = start; return; }
-    float ratio = std::pow(stop / start, 1.0f / (len - 1));
+    float ratio = std::pow(stop / start, 1.0f / static_cast<float>(len - 1));
     weights[0] = start;
     for (int i = 1; i < len; ++i)
         weights[i] = weights[i - 1] * ratio;
 }
 
-float LoopFinder::waveformContinuity(const float* signal, int signalLen,
-                                      int startSample, int endSample,
-                                      int windowLen) {
-    if (windowLen <= 0) return 0.0f;
-    if (endSample < windowLen || startSample < 0) return 0.0f;
-    if (startSample + windowLen > signalLen) return 0.0f;
-
-    float mse = 0.0f, ref = 0.0f;
-    for (int i = 0; i < windowLen; ++i) {
-        float a = signal[endSample - windowLen + i];   // tail before loop end
-        float b = signal[startSample + i];             // head after loop start
-        float diff = a - b;
-        mse += diff * diff;
-        ref += a * a + b * b;
-    }
-    mse /= windowLen;
-    ref  /= (2.0f * windowLen);
-    return (ref < 1e-10f) ? 0.95f : (1.0f / (1.0f + mse / ref));
-}
-
-void LoopFinder::normalizeChroma(std::vector<std::vector<float>>& chroma) {
-    if (chroma.empty()) return;
-    int numFrames = static_cast<int>(chroma[0].size());
-    for (int t = 0; t < numFrames; ++t) {
-        float norm2 = 0.0f;
-        for (int c = 0; c < 12; ++c)
-            norm2 += chroma[c][t] * chroma[c][t];
-        if (norm2 > 1e-10f) {
-            float inv = 1.0f / std::sqrt(norm2);
-            for (int c = 0; c < 12; ++c)
-                chroma[c][t] *= inv;
-        }
-    }
-}
-
 // ---- Candidate pair enumeration ----
 
-void LoopFinder::findCandidatePairs(const std::vector<std::vector<float>>& chroma,
-                                    const std::vector<std::vector<float>>& powerDB,
+void LoopFinder::findCandidatePairs(const std::vector<float>& chromaFlat, int numFrames,
+                                    const std::vector<float>& framePeakDb,
                                     const std::vector<int>& beats,
                                     int minLoopFrames, int maxLoopFrames,
+                                    float noteDevThreshold, float maxLoudnessDiffDb,
                                     std::vector<LoopPoint>& candidates) {
     candidates.clear();
-    LF_LOG("[findCandidatePairs] beats=%zu minLoop=%d maxLoop=%d", beats.size(), minLoopFrames, maxLoopFrames);
-    if (beats.size() < 2) return;
+    if (beats.size() < 2 || numFrames <= 0) return;
 
-    const float NOTE_DEVIATION_THRESHOLD = 0.0875f;
-    const float ACCEPTABLE_LOUDNESS_DIFF   = 0.5f;
-
-    int numBeats = static_cast<int>(beats.size());
-    int numChromaFrames = chroma.empty() ? 0 : static_cast<int>(chroma[0].size());
-    LF_LOG("[findCandidatePairs] chroma=%zux%d", chroma.size(), numChromaFrames);
-
-    std::vector<float> maxPowerPerBeat(numBeats);
-
-    int numPowerDBFrames = powerDB.empty() ? 0 : static_cast<int>(powerDB[0].size());
-    LF_LOG("[findCandidatePairs] powerDB=%zux%d", powerDB.size(), numPowerDBFrames);
+    const int numBeats = static_cast<int>(beats.size());
+    std::vector<float> beatChroma(static_cast<size_t>(numBeats) * 12, 0.0f);
+    std::vector<float> beatPeakDb(static_cast<size_t>(numBeats), 0.0f);
+    std::vector<float> beatNoteThresh(static_cast<size_t>(numBeats), 0.0f);
 
     for (int i = 0; i < numBeats; ++i) {
-        int frame = beats[i];
-        if (frame < 0 || frame >= numChromaFrames) {
-            LF_LOG("[findCandidatePairs] WARN beat[%d]=%d out of chroma range [0,%d)", i, frame, numChromaFrames);
-            continue;
-        }
-        maxPowerPerBeat[i] = 0.0f;
-
-        if (frame >= 0 && frame < numPowerDBFrames) {
-            float maxVal = powerDB.empty() ? 0.0f : powerDB[0][frame];
-            for (size_t f = 0; f < powerDB.size(); ++f)
-                maxVal = std::max(maxVal, powerDB[f][frame]);
-            maxPowerPerBeat[i] = maxVal;
-        }
-    }
-
-    std::vector<float> beatChroma(static_cast<size_t>(numBeats) * 12);
-    for (int i = 0; i < numBeats; ++i) {
-        int frame = beats[i];
-        if (frame >= 0 && frame < numChromaFrames) {
-            float* dst = &beatChroma[i * 12];
-            for (int c = 0; c < 12; ++c)
-                dst[c] = chroma[c][frame];
-        }
+        int f = beats[static_cast<size_t>(i)];
+        if (f < 0 || f >= numFrames) continue;
+        const float* src = chromaFlat.data() + static_cast<size_t>(f) * 12;
+        float* dst = beatChroma.data() + static_cast<size_t>(i) * 12;
+        for (int c = 0; c < 12; ++c) dst[c] = src[c];
+        beatPeakDb[static_cast<size_t>(i)] = framePeakDb[static_cast<size_t>(f)];
+        beatNoteThresh[static_cast<size_t>(i)] = vectorNorm12(dst) * noteDevThreshold;
     }
 
     for (int endIdx = 0; endIdx < numBeats; ++endIdx) {
-        int loopEnd = beats[endIdx];
-        if (loopEnd >= numChromaFrames) continue;
-        float loudEnd = maxPowerPerBeat[endIdx];
-        const float* chromaEnd = &beatChroma[endIdx * 12];
-        float noteThreshold = vectorNorm(chromaEnd, 12) * NOTE_DEVIATION_THRESHOLD;
+        int loopEnd = beats[static_cast<size_t>(endIdx)];
+        if (loopEnd < 0 || loopEnd >= numFrames) continue;
+        const float loudEnd = beatPeakDb[static_cast<size_t>(endIdx)];
+        const float* chromaEnd = beatChroma.data() + static_cast<size_t>(endIdx) * 12;
+        const float noteThreshSq = beatNoteThresh[static_cast<size_t>(endIdx)] *
+                                   beatNoteThresh[static_cast<size_t>(endIdx)];
 
         for (int startIdx = endIdx - 1; startIdx >= 0; --startIdx) {
-            int loopStart = beats[startIdx];
-            if (loopStart >= numChromaFrames) continue;
+            int loopStart = beats[static_cast<size_t>(startIdx)];
+            if (loopStart < 0 || loopStart >= numFrames) continue;
             int loopLen = loopEnd - loopStart;
 
             if (loopLen > maxLoopFrames) break;
             if (loopLen < minLoopFrames) continue;
 
-            float loudnessDiff = std::abs(loudEnd - maxPowerPerBeat[startIdx]);
-            if (loudnessDiff > ACCEPTABLE_LOUDNESS_DIFF) continue;
+            float loudDiff = std::abs(loudEnd - beatPeakDb[static_cast<size_t>(startIdx)]);
+            if (loudDiff > maxLoudnessDiffDb) continue;
 
-            const float* chromaStart = &beatChroma[startIdx * 12];
-            float noteDist = 0.0f;
+            const float* chromaStart = beatChroma.data() + static_cast<size_t>(startIdx) * 12;
+            float distSq = 0.0f;
             for (int c = 0; c < 12; ++c) {
-                float diff = chromaEnd[c] - chromaStart[c];
-                noteDist += diff * diff;
+                float d = chromaEnd[c] - chromaStart[c];
+                distSq += d * d;
             }
-            noteDist = std::sqrt(noteDist);
-
-            if (noteDist > noteThreshold) continue;
+            if (distSq > noteThreshSq) continue;
 
             LoopPoint lp;
-            lp.loopStart    = loopStart;
-            lp.loopEnd      = loopEnd;
+            lp.loopStart      = loopStart;
+            lp.loopEnd        = loopEnd;
             lp.loopStartFrame = loopStart;
             lp.loopEndFrame   = loopEnd;
-            lp.noteDiff     = noteDist;
-            lp.loudnessDiff = loudnessDiff;
-            lp.score        = 0.0f;
+            lp.noteDiff       = std::sqrt(distSq);
+            lp.loudnessDiff   = loudDiff;
+            lp.score          = 0.0f;
             candidates.push_back(lp);
         }
     }
-    LF_LOG("[findCandidatePairs] found %zu candidates", candidates.size());
+    LF_LOG("[findCandidatePairs] beats=%d found=%zu", numBeats, candidates.size());
 }
 
-// ---- Cosine similarity scoring ----
+// ---- Perceptual bidirectional scoring ----
 
-void LoopFinder::scoreCandidates(const std::vector<std::vector<float>>& chroma,
+void LoopFinder::scoreCandidates(const std::vector<float>& chromaFlat, int numFrames,
+                                 const std::vector<double>& loudnessCsum,
                                  float bpm, int hopSize, int sampleRate,
-                                 std::vector<LoopPoint>& candidates,
-                                 int endpointRefineRadius) {
-    LF_LOG("[scoreCandidates] candidates=%zu bpm=%.1f", candidates.size(), bpm);
-    if (candidates.empty()) return;
+                                 std::vector<LoopPoint>& candidates) {
+    if (candidates.empty() || numFrames <= 0) return;
 
-    int numChromaFrames = static_cast<int>(chroma[0].size());
-    std::vector<float> normChroma(static_cast<size_t>(numChromaFrames) * 12, 0.0f);
-    for (int t = 0; t < numChromaFrames; ++t) {
+    // Pre-normalize chroma frames to L2 unit length for fast cosine similarity
+    std::vector<float> normChroma(static_cast<size_t>(numFrames) * 12, 0.0f);
+    for (int t = 0; t < numFrames; ++t) {
+        const float* src = chromaFlat.data() + static_cast<size_t>(t) * 12;
         float norm2 = 0.0f;
-        for (int c = 0; c < 12; ++c)
-            norm2 += chroma[c][t] * chroma[c][t];
+        for (int c = 0; c < 12; ++c) norm2 += src[c] * src[c];
         if (norm2 <= 1e-10f) continue;
         float invNorm = 1.0f / std::sqrt(norm2);
-        for (int c = 0; c < 12; ++c)
-            normChroma[static_cast<size_t>(t) * 12 + c] = chroma[c][t] * invNorm;
+        float* dst = normChroma.data() + static_cast<size_t>(t) * 12;
+        for (int c = 0; c < 12; ++c) dst[c] = src[c] * invNorm;
     }
 
-    float beatsPerSec = bpm / 60.0f;
-    int numTestBeats = 12;
-    float secondsToTest = numTestBeats / beatsPerSec;
+    float safeBpm = (bpm >= 40.0f && bpm <= 240.0f) ? bpm : 120.0f;
+    constexpr int kNumTestBeats = 12;
+    float secondsToTest = static_cast<float>(kNumTestBeats) / (safeBpm / 60.0f);
     int testOffsetFrames = static_cast<int>(secondsToTest * sampleRate / hopSize);
-    if (testOffsetFrames > numChromaFrames)
-        testOffsetFrames = numChromaFrames / 4;
+    if (testOffsetFrames > numFrames) testOffsetFrames = numFrames / 4;
     if (testOffsetFrames < 2) testOffsetFrames = 2;
-    LF_LOG("[scoreCandidates] testOffsetFrames=%d", testOffsetFrames);
 
+    // Prune candidates when count is large (aligned with PyMusicLooper)
     if (candidates.size() >= 100) {
         std::vector<float> noteVals, loudVals;
         noteVals.reserve(candidates.size());
         loudVals.reserve(candidates.size());
-        for (auto& lp : candidates) {
+        for (const auto& lp : candidates) {
             if (lp.noteDiff > 1e-3f) noteVals.push_back(lp.noteDiff);
             if (lp.loudnessDiff > 1e-3f) loudVals.push_back(lp.loudnessDiff);
         }
-        if (!noteVals.empty() && !loudVals.empty()) {
-            auto noteMid = noteVals.begin() + noteVals.size() * 3 / 4;
+        if (noteVals.size() > 3 && loudVals.size() > 3) {
+            auto noteMid = noteVals.begin() + (noteVals.size() * 3) / 4;
             std::nth_element(noteVals.begin(), noteMid, noteVals.end());
-            float noteThreshold = *noteMid;
+            float noteThresh = *noteMid;
 
             auto loudMid = loudVals.begin() + loudVals.size() / 2;
             std::nth_element(loudVals.begin(), loudMid, loudVals.end());
-            float dbThreshold = std::max(0.25f, *loudMid);
+            float dbThresh = std::max(2.0f, *loudMid);
 
             std::vector<LoopPoint> filtered;
             filtered.reserve(candidates.size());
-            for (auto& lp : candidates) {
-                if (lp.loudnessDiff <= dbThreshold && lp.noteDiff <= noteThreshold)
+            for (const auto& lp : candidates) {
+                if (lp.loudnessDiff <= dbThresh && lp.noteDiff <= noteThresh)
                     filtered.push_back(lp);
             }
-            candidates = std::move(filtered);
-            LF_LOG("[scoreCandidates] pruned to %zu (note<%.4f loud<%.4f)",
-                   candidates.size(), noteThreshold, dbThreshold);
+            if (!filtered.empty()) {
+                candidates = std::move(filtered);
+                LF_LOG("[scoreCandidates] pruned to %zu (note<=%.4f loud<=%.2f dB)",
+                       candidates.size(), noteThresh, dbThresh);
+            }
         }
     }
 
-    float weightStart = std::max(2.0f, static_cast<float>(testOffsetFrames) / 12.0f);
-
-    std::vector<float> weights(testOffsetFrames);
+    float weightStart = std::max(2.0f, static_cast<float>(testOffsetFrames) / static_cast<float>(kNumTestBeats));
+    std::vector<float> weights(static_cast<size_t>(testOffsetFrames));
     geometricWeights(testOffsetFrames, weights.data(), weightStart, 1.0f);
 
-    std::vector<float> revWeights(testOffsetFrames);
-    geometricWeights(testOffsetFrames, revWeights.data(), weightStart, 1.0f);
+    std::vector<float> revWeights = weights;
     std::reverse(revWeights.begin(), revWeights.end());
 
-    std::vector<float> lookaheadBuf(testOffsetFrames);
-    std::vector<float> lookbehindBuf(testOffsetFrames);
-    std::vector<float> padded(testOffsetFrames);
+    const int minValidFrames = std::max(1, testOffsetFrames / 4);
+    const int boundaryWinFrames = std::max(2, static_cast<int>(kBoundaryLoudnessWindowSec * sampleRate / hopSize));
+    const int macroWinFrames    = std::max(4, static_cast<int>(kMacroLoudnessWindowSec * sampleRate / hopSize));
 
-    // Local scoring lambda – re-uses the same lookahead/lookbehind chroma similarity logic.
-    auto computeScore = [&](int b1, int b2) -> float {
-        if (b1 < 0 || b2 < 0 || b1 >= numChromaFrames || b2 >= numChromaFrames || b2 <= b1)
-            return -1.0f;
-        int b1End = std::min(b1 + testOffsetFrames, numChromaFrames);
-        int b2End = std::min(b2 + testOffsetFrames, numChromaFrames);
-        int maxOffset = std::min(b1End - b1, b2End - b2);
-        float laScore = 0.0f;
-        if (maxOffset > 0) {
-            float wSum = 0.0f;
-            for (int i = 0; i < maxOffset; ++i) {
-                const float* ca = &normChroma[static_cast<size_t>(b1 + i) * 12];
-                const float* cb = &normChroma[static_cast<size_t>(b2 + i) * 12];
-                float d = dotProduct(ca, cb, 12);
-                float w = (i < testOffsetFrames) ? weights[i] : 0.0f;
-                laScore += d * w;
-                wSum += w;
-            }
-            if (wSum > 0.0f) laScore /= wSum;
-        }
-        int maxNeg = std::min(testOffsetFrames, std::min(b1, b2));
-        int b1s = b1 - maxNeg;
-        int b2s = b2 - maxNeg;
-        float lbScore = 0.0f;
-        if (maxNeg > 0) {
-            float wSum = 0.0f;
-            for (int i = 0; i < maxNeg; ++i) {
-                const float* ca = &normChroma[static_cast<size_t>(b1s + i) * 12];
-                const float* cb = &normChroma[static_cast<size_t>(b2s + i) * 12];
-                float d = dotProduct(ca, cb, 12);
-                float w = (i < testOffsetFrames) ? revWeights[i] : 0.0f;
-                lbScore += d * w;
-                wSum += w;
-            }
-            if (wSum > 0.0f) lbScore /= wSum;
-        }
-        return std::max(laScore, lbScore);
-    };
+    const int numCand = static_cast<int>(candidates.size());
 
-    for (auto& lp : candidates) {
-        int b1 = static_cast<int>(lp.loopStart);
-        int b2 = static_cast<int>(lp.loopEnd);
-
-        if (b1 < 0 || b1 >= numChromaFrames || b2 < 0 || b2 >= numChromaFrames) {
-            LF_LOG("[scoreCandidates] WARN b1=%d b2=%d out of [0,%d)", b1, b2, numChromaFrames);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int idx = 0; idx < numCand; ++idx) {
+        auto& lp = candidates[static_cast<size_t>(idx)];
+        int b1 = lp.loopStartFrame;
+        int b2 = lp.loopEndFrame;
+        if (b1 < 0 || b1 >= numFrames || b2 < 0 || b2 >= numFrames) {
+            lp.score = 0.0f;
             continue;
         }
 
-        int b1End = std::min(b1 + testOffsetFrames, numChromaFrames);
-        int b2End = std::min(b2 + testOffsetFrames, numChromaFrames);
-        int maxOffset = std::min(b1End - b1, b2End - b2);
-
-        float lookaheadScore = 0.0f;
-        for (int i = 0; i < maxOffset; ++i) {
-            const float* chromaA = &normChroma[static_cast<size_t>(b1 + i) * 12];
-            const float* chromaB = &normChroma[static_cast<size_t>(b2 + i) * 12];
-            lookaheadBuf[i] = dotProduct(chromaA, chromaB, 12);
-        }
-
-        if (maxOffset > 0) {
-            float wSum = 0.0f;
-            if (maxOffset < testOffsetFrames) {
-                std::fill(padded.begin(), padded.end(), 0.0f);
-                for (int i = 0; i < maxOffset; ++i) padded[i] = lookaheadBuf[i];
-                for (int i = 0; i < testOffsetFrames; ++i) {
-                    lookaheadScore += padded[i] * weights[i];
-                    wSum += weights[i];
+        // 1. Lookahead similarity
+        int maxLA = std::min(testOffsetFrames, std::min(numFrames - b1, numFrames - b2));
+        float laScore = 0.0f;
+        if (maxLA > 0) {
+            float sum = 0.0f, wSum = 0.0f;
+            if (maxLA >= minValidFrames) {
+                for (int i = 0; i < maxLA; ++i) {
+                    const float* ca = normChroma.data() + static_cast<size_t>(b1 + i) * 12;
+                    const float* cb = normChroma.data() + static_cast<size_t>(b2 + i) * 12;
+                    float w = weights[static_cast<size_t>(i)];
+                    sum  += dotProduct12(ca, cb) * w;
+                    wSum += w;
                 }
             } else {
-                for (int i = 0; i < maxOffset; ++i) {
-                    lookaheadScore += lookaheadBuf[i] * weights[i];
-                    wSum += weights[i];
+                // Guard against tiny boundary fragments (< 25% of testOffsetFrames)
+                for (int i = 0; i < maxLA; ++i) {
+                    const float* ca = normChroma.data() + static_cast<size_t>(b1 + i) * 12;
+                    const float* cb = normChroma.data() + static_cast<size_t>(b2 + i) * 12;
+                    sum += dotProduct12(ca, cb) * weights[static_cast<size_t>(i)];
                 }
+                for (int i = 0; i < minValidFrames; ++i)
+                    wSum += weights[static_cast<size_t>(i)];
             }
-            lookaheadScore /= wSum;
+            if (wSum > 0.0f) laScore = sum / wSum;
         }
 
-        int maxNegOffset = std::min(testOffsetFrames, std::min(b1, b2));
-        int b1Start = b1 - maxNegOffset;
-        int b2Start = b2 - maxNegOffset;
-
-        float lookbehindScore = 0.0f;
-        for (int i = 0; i < maxNegOffset; ++i) {
-            const float* chromaA = &normChroma[static_cast<size_t>(b1Start + i) * 12];
-            const float* chromaB = &normChroma[static_cast<size_t>(b2Start + i) * 12];
-            lookbehindBuf[i] = dotProduct(chromaA, chromaB, 12);
-        }
-
-        if (maxNegOffset > 0) {
-            float wSum = 0.0f;
-            if (maxNegOffset < testOffsetFrames) {
-                std::fill(padded.begin(), padded.end(), 0.0f);
-                for (int i = 0; i < maxNegOffset; ++i) padded[i] = lookbehindBuf[i];
-                for (int i = 0; i < testOffsetFrames; ++i) {
-                    lookbehindScore += padded[i] * revWeights[i];
-                    wSum += revWeights[i];
+        // 2. Lookbehind similarity
+        int maxLB = std::min(testOffsetFrames, std::min(b1, b2));
+        float lbScore = 0.0f;
+        if (maxLB > 0) {
+            int b1s = b1 - maxLB;
+            int b2s = b2 - maxLB;
+            float sum = 0.0f, wSum = 0.0f;
+            if (maxLB >= minValidFrames) {
+                int wOff = testOffsetFrames - maxLB;
+                for (int i = 0; i < maxLB; ++i) {
+                    const float* ca = normChroma.data() + static_cast<size_t>(b1s + i) * 12;
+                    const float* cb = normChroma.data() + static_cast<size_t>(b2s + i) * 12;
+                    float w = revWeights[static_cast<size_t>(wOff + i)];
+                    sum  += dotProduct12(ca, cb) * w;
+                    wSum += w;
                 }
             } else {
-                for (int i = 0; i < maxNegOffset; ++i) {
-                    lookbehindScore += lookbehindBuf[i] * revWeights[i];
-                    wSum += revWeights[i];
+                int wOff = testOffsetFrames - maxLB;
+                for (int i = 0; i < maxLB; ++i) {
+                    const float* ca = normChroma.data() + static_cast<size_t>(b1s + i) * 12;
+                    const float* cb = normChroma.data() + static_cast<size_t>(b2s + i) * 12;
+                    sum += dotProduct12(ca, cb) * revWeights[static_cast<size_t>(wOff + i)];
                 }
+                int minOff = testOffsetFrames - minValidFrames;
+                for (int i = minOff; i < testOffsetFrames; ++i)
+                    wSum += revWeights[static_cast<size_t>(i)];
             }
-            lookbehindScore /= wSum;
+            if (wSum > 0.0f) lbScore = sum / wSum;
         }
 
-        lp.score = std::max(lookaheadScore, lookbehindScore);
-    }
+        // 3. Perceptual boundary loudness-jump penalties (200 ms)
+        if (loudnessCsum.size() > 1) {
+            float postJump = boundaryLoudnessDiffDb(
+                b1, b2, loudnessCsum, boundaryWinFrames, true, lp.loudnessDiff);
+            float preJump = boundaryLoudnessDiffDb(
+                b1, b2, loudnessCsum, boundaryWinFrames, false, lp.loudnessDiff);
 
-    std::sort(candidates.begin(), candidates.end(),
-              [](const LoopPoint& a, const LoopPoint& b) {
-                  return a.score > b.score;
-              });
+            laScore = std::max(0.0f, laScore - quadraticBoundedPenalty(
+                postJump, kBoundaryLoudnessPenaltyCap, kBoundaryLoudnessRefDb));
+            lbScore = std::max(0.0f, lbScore - quadraticBoundedPenalty(
+                preJump, kBoundaryLoudnessPenaltyCap, kBoundaryLoudnessRefDb));
+        }
 
-    // ---- Local endpoint refinement for top candidates ----
-    if (endpointRefineRadius > 0) {
-        const int topK = std::min(50, static_cast<int>(candidates.size()));
-        const int searchRadius = std::max(0, endpointRefineRadius);
-        for (int i = 0; i < topK; ++i) {
-            auto& lp = candidates[i];
-            int origB1 = static_cast<int>(lp.loopStart);
-            int origB2 = static_cast<int>(lp.loopEnd);
-            int bestB1 = origB1;
-            int bestB2 = origB2;
-            float originalScore = lp.score;
-            float bestScore = lp.score;
-            for (int dB1 = -searchRadius; dB1 <= searchRadius; ++dB1) {
-                for (int dB2 = -searchRadius; dB2 <= searchRadius; ++dB2) {
-                    if (dB1 == 0 && dB2 == 0) continue;
-                    int nb1 = origB1 + dB1;
-                    int nb2 = origB2 + dB2;
-                    if (nb1 < 0 || nb2 >= numChromaFrames || nb2 <= nb1) continue;
-                    float s = computeScore(nb1, nb2);
-                    if (s > bestScore) {
-                        bestScore = s;
-                        bestB1 = nb1;
-                        bestB2 = nb2;
-                    }
-                }
-            }
-            if (bestScore > lp.score) {
-                lp.loopStart      = bestB1;
-                lp.loopEnd        = bestB2;
-                lp.loopStartFrame = bestB1;
-                lp.loopEndFrame   = bestB2;
-                // Keep the original ranking score: refinement should improve
-                // endpoint placement without letting local score bumps reorder
-                // unrelated candidates ahead of musically preferred loops.
-                lp.score          = originalScore;
-                // recompute noteDiff (Euclidean distance on raw chroma endpoints)
-                float nd = 0.0f;
-                for (int c = 0; c < 12; ++c) {
-                    float diff = chroma[c][bestB1] - chroma[c][bestB2];
-                    nd += diff * diff;
-                }
-                lp.noteDiff = std::sqrt(nd);
-                // loudnessDiff intentionally left unchanged
+        // 4. Bidirectional continuity blend
+        float bestDir  = std::max(laScore, lbScore);
+        float otherDir = std::min(laScore, lbScore);
+        float score = (1.0f - kBidirectionalBlendWeight) * bestDir +
+                      kBidirectionalBlendWeight * otherDir;
+
+        // 5. Macroscopic (~1 s) across-boundary loudness-cliff penalty
+        if (loudnessCsum.size() > 1) {
+            float cliffDb = macroLoudnessCliffDb(b1, b2, loudnessCsum, macroWinFrames);
+            if (cliffDb > 0.0f) {
+                score = std::max(0.0f, score - quadraticBoundedPenalty(
+                    cliffDb, kMacroLoudnessPenaltyCap, kMacroLoudnessRefDb));
             }
         }
+
+        lp.score = score;
     }
 
-    // ---- Near-duplicate NMS (non-maximum suppression) ----
-    // Sort so the best candidate in each (start,end) cluster comes first.
-    // Then keep the highest-scoring candidate and skip any other candidate
-    // whose loopStartFrame and loopEndFrame are both within nmsFrameRadius
-    // of an already-kept candidate.
-    const int nmsFrameRadius = 12;
     std::sort(candidates.begin(), candidates.end(),
               [](const LoopPoint& a, const LoopPoint& b) {
                   if (a.score != b.score) return a.score > b.score;
                   if (a.loudnessDiff != b.loudnessDiff) return a.loudnessDiff < b.loudnessDiff;
                   return a.noteDiff < b.noteDiff;
               });
-    std::vector<LoopPoint> kept;
-    kept.reserve(candidates.size());
-    for (const auto& lp : candidates) {
-        bool nearDuplicate = false;
-        for (const auto& kp : kept) {
-            if (std::abs(lp.loopStartFrame - kp.loopStartFrame) <= nmsFrameRadius &&
-                std::abs(lp.loopEndFrame - kp.loopEndFrame) <= nmsFrameRadius) {
-                nearDuplicate = true;
-                break;
-            }
-        }
-        if (!nearDuplicate) {
-            kept.push_back(lp);
-        }
-    }
-    candidates = std::move(kept);
-
-    LF_LOG("[scoreCandidates] done topScore=%.4f",
-           candidates.empty() ? 0.0f : candidates[0].score);
 }
 
 // ---- Duration prioritization ----
@@ -499,30 +787,28 @@ void LoopFinder::prioritizeDuration(std::vector<LoopPoint>& candidates) {
     std::vector<float> scoreVals, loudVals;
     scoreVals.reserve(candidates.size());
     loudVals.reserve(candidates.size());
-    for (auto& lp : candidates) {
+    for (const auto& lp : candidates) {
         scoreVals.push_back(lp.score);
-        if (lp.loudnessDiff > 1e-3f) loudVals.push_back(lp.loudnessDiff);
+        loudVals.push_back(lp.loudnessDiff);
     }
 
-    auto score90 = scoreVals.begin() + scoreVals.size() * 9 / 10;
+    auto score90 = scoreVals.begin() + (scoreVals.size() * 9) / 10;
     std::nth_element(scoreVals.begin(), score90, scoreVals.end());
-    const float durationScoreTolerance = 1e-3f;  // Allow nearly-equal-scoring longer candidates
-    float scoreThreshold = std::max(*score90, candidates[0].score - durationScoreTolerance);
+    constexpr float kDurationScoreTolerance = 1e-4f;
+    float scoreThreshold = std::max(*score90, candidates[0].score - kDurationScoreTolerance);
 
-    float dbThreshold = 0.25f;
-    if (!loudVals.empty()) {
-        auto loudMid = loudVals.begin() + loudVals.size() / 2;
-        std::nth_element(loudVals.begin(), loudMid, loudVals.end());
-        dbThreshold = std::max(0.25f, *loudMid);
-    }
+    auto loudMid = loudVals.begin() + loudVals.size() / 2;
+    std::nth_element(loudVals.begin(), loudMid, loudVals.end());
+    float dbThreshold = *loudMid;
 
     int bestDurationIdx = 0;
     int64_t bestDuration = 0;
 
-    for (int i = 0; i < (int)candidates.size(); ++i) {
-        if (candidates[i].score < scoreThreshold) break;
-        if (candidates[i].loudnessDiff > dbThreshold) continue;
-        int64_t dur = candidates[i].loopEnd - candidates[i].loopStart;
+    for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {
+        if (candidates[static_cast<size_t>(i)].score < scoreThreshold) break;
+        if (candidates[static_cast<size_t>(i)].loudnessDiff > dbThreshold) continue;
+        int64_t dur = candidates[static_cast<size_t>(i)].loopEnd -
+                      candidates[static_cast<size_t>(i)].loopStart;
         if (dur > bestDuration) {
             bestDuration = dur;
             bestDurationIdx = i;
@@ -530,7 +816,7 @@ void LoopFinder::prioritizeDuration(std::vector<LoopPoint>& candidates) {
     }
 
     if (bestDurationIdx > 0) {
-        LoopPoint best = candidates[bestDurationIdx];
+        LoopPoint best = candidates[static_cast<size_t>(bestDurationIdx)];
         candidates.erase(candidates.begin() + bestDurationIdx);
         candidates.insert(candidates.begin(), best);
     }
@@ -538,66 +824,100 @@ void LoopFinder::prioritizeDuration(std::vector<LoopPoint>& candidates) {
 
 // ---- Main analysis pipeline ----
 
+std::vector<LoopPoint> LoopFinder::analyze(const PCMData& audio, const Config& config) {
+    if (audio.samples.empty() || audio.sampleRate <= 0) return {};
+
+    const float* playbackPtr = audio.playbackSamples.empty()
+                               ? audio.samples.data()
+                               : audio.playbackSamples.data();
+    const int64_t playbackFrames = audio.playbackSamples.empty()
+                                   ? static_cast<int64_t>(audio.samples.size())
+                                   : audio.totalSamples;
+    const int playbackChannels = audio.playbackSamples.empty() ? 1 : audio.numChannels;
+    const int64_t trimStart = audio.playbackSamples.empty() ? 0 : audio.trimStart;
+
+    return analyzeImpl(audio.samples.data(),
+                       static_cast<int>(audio.samples.size()),
+                       playbackPtr, playbackFrames, playbackChannels,
+                       trimStart, audio.sampleRate, config);
+}
+
 std::vector<LoopPoint> LoopFinder::analyze(const float* monoSignal, int signalLen,
                                            int sampleRate, const Config& config) {
-    std::vector<LoopPoint> results;
-    LF_LOG("[analyze] signalLen=%d sampleRate=%d nFFT=%d hopSize=%d",
-           signalLen, sampleRate, config.nFFT, config.hopSize);
+    if (!monoSignal || signalLen <= 0 || sampleRate <= 0) return {};
+    return analyzeImpl(monoSignal, signalLen,
+                       monoSignal, static_cast<int64_t>(signalLen), 1,
+                       0, sampleRate, config);
+}
 
+std::vector<LoopPoint> LoopFinder::analyzeImpl(const float* monoSignal, int signalLen,
+                                               const float* playbackInterleaved,
+                                               int64_t playbackFrames, int playbackChannels,
+                                               int64_t trimStart, int sampleRate,
+                                               const Config& config) {
+    std::vector<LoopPoint> results;
     auto t0 = std::chrono::high_resolution_clock::now();
     auto t1 = t0;
 
-    // 1. STFT
-    LF_LOG("[analyze] step 1: STFT init");
+    // 1. STFT (frame-major contiguous power spectrum, OpenMP parallel)
     STFT stft;
     if (!stft.init(config.nFFT, config.hopSize)) {
-        fprintf(stderr, "[loopfinder] ERROR: STFT init failed\n");
         return results;
     }
 
-    std::vector<std::vector<float>> powerSpec;
-    int numFreqBins, numFrames;
-    stft.computePower(monoSignal, signalLen, powerSpec, numFreqBins, numFrames);
-    LF_LOG("[analyze] step 1 done: freqBins=%d frames=%d", numFreqBins, numFrames);
+    std::vector<float> powerFlat;
+    int numFreqBins = 0, numFrames = 0;
+    stft.computePowerFlat(monoSignal, signalLen, powerFlat, numFreqBins, numFrames);
+    if (numFreqBins <= 0 || numFrames <= 0) return results;
+
     t1 = std::chrono::high_resolution_clock::now();
     LF_PERF("STFT", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
     t0 = t1;
 
-    // 2. Optional HPSS
-    LF_LOG("[analyze] step 2: HPSS use=%d", config.useHPSS ? 1 : 0);
-    std::vector<std::vector<float>> harmonicSpec;
-    const std::vector<std::vector<float>>* chromaSource = &powerSpec;
+    // 2. Optional HPSS (disabled by default for better quality and speed)
+    std::vector<float> chromaPowerFlat;
+    const float* chromaSpecPtr = powerFlat.data();
     if (config.useHPSS) {
+        std::vector<std::vector<float>> power2D(numFreqBins, std::vector<float>(numFrames));
+        for (int t = 0; t < numFrames; ++t) {
+            const float* src = powerFlat.data() + static_cast<size_t>(t) * numFreqBins;
+            for (int k = 0; k < numFreqBins; ++k)
+                power2D[k][t] = src[k];
+        }
+        std::vector<std::vector<float>> harmonic2D;
         HPSS hpss;
-        hpss.harmonicOnly(powerSpec, harmonicSpec);
-        chromaSource = &harmonicSpec;
-        LF_LOG("[analyze] step 2 done: harmonic %zux%zu", harmonicSpec.size(),
-               harmonicSpec.empty() ? 0 : harmonicSpec[0].size());
+        hpss.harmonicOnly(power2D, harmonic2D);
+        chromaPowerFlat.resize(static_cast<size_t>(numFrames) * numFreqBins);
+        for (int t = 0; t < numFrames; ++t) {
+            float* dst = chromaPowerFlat.data() + static_cast<size_t>(t) * numFreqBins;
+            for (int k = 0; k < numFreqBins; ++k)
+                dst[k] = harmonic2D[k][t];
+        }
+        chromaSpecPtr = chromaPowerFlat.data();
     }
     t1 = std::chrono::high_resolution_clock::now();
-    LF_PERF(config.useHPSS ? "HPSS" : "HPSS skipped", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+    LF_PERF(config.useHPSS ? "HPSS" : "HPSS skipped",
+            std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
     t0 = t1;
 
-    // 3. Chroma
-    LF_LOG("[analyze] step 3: Chroma");
+    // 3. Chroma (frame-major contiguous [frame * 12 + c])
     ChromaExtractor chromaExtractor;
-    std::vector<std::vector<float>> chromagram;
-    chromaExtractor.extract(*chromaSource, sampleRate, config.nFFT, chromagram);
-    LF_LOG("[analyze] step 3 done: chroma %zux%zu", chromagram.size(),
-           chromagram.empty() ? 0 : chromagram[0].size());
+    std::vector<float> chromaFlat;
+    chromaExtractor.extractFlat(chromaSpecPtr, numFreqBins, numFrames,
+                                sampleRate, config.nFFT, chromaFlat);
+    chromaPowerFlat.clear();
+    chromaPowerFlat.shrink_to_fit();
+
     t1 = std::chrono::high_resolution_clock::now();
     LF_PERF("Chroma", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
     t0 = t1;
 
-    // 4. Power DB
-    LF_LOG("[analyze] step 4: powerDB");
-    std::vector<std::vector<float>> powerDB(numFreqBins, std::vector<float>(numFrames, 0.0f));
+    // 4. True A-weighted loudness: 1D framePeakDb + 1D loudnessCsum (no 2D powerDB matrix)
+    std::vector<float> framePeakDb(static_cast<size_t>(numFrames), -80.0f);
+    std::vector<double> loudnessCsum(static_cast<size_t>(numFrames) + 1, 0.0);
     {
-        std::vector<float> allVals;
-        allVals.reserve(static_cast<size_t>(numFreqBins) * numFrames);
-
-        const float logScale = 10.0f / std::log(10.0f);
-        std::vector<float> aWeightsDb(numFreqBins, -80.0f);
+        std::vector<float> aWeightDb(static_cast<size_t>(numFreqBins), -80.0f);
+        std::vector<float> aWeightLin(static_cast<size_t>(numFreqBins), 1e-8f);
         for (int k = 1; k < numFreqBins; ++k) {
             float freq = (k * sampleRate) / static_cast<float>(config.nFFT);
             float f2 = freq * freq;
@@ -605,167 +925,180 @@ std::vector<LoopPoint> LoopFinder::analyze(const float* monoSignal, int signalLe
             float denA = (f2 + 20.6f * 20.6f) *
                          std::sqrt((f2 + 107.7f * 107.7f) * (f2 + 737.9f * 737.9f)) *
                          (f2 + 12194.0f * 12194.0f);
-            float linearA = (denA > 0) ? (numA / denA) : 0.0f;
-            aWeightsDb[k] = (linearA > 1e-20f)
-                ? std::max(-80.0f, 2.0f + 20.0f * std::log10(linearA))
+            float linA = (denA > 0.0f) ? (numA / denA) : 0.0f;
+            float dbA = (linA > 1e-20f)
+                ? std::max(-80.0f, 2.0f + 20.0f * std::log10(linA))
                 : -80.0f;
+            aWeightDb[static_cast<size_t>(k)]  = dbA;
+            aWeightLin[static_cast<size_t>(k)] = std::pow(10.0f, dbA / 10.0f);
         }
 
-        std::vector<std::vector<float>> firstPowerDb(numFreqBins, std::vector<float>(numFrames, 0.0f));
-        float maxPowerDb = -1e30f;
-        for (int k = 0; k < numFreqBins; ++k) {
-            for (int t = 0; t < numFrames; ++t) {
-                float powerDb = logScale * std::log(std::max(powerSpec[k][t], 1e-10f));
-                firstPowerDb[k][t] = powerDb;
-                maxPowerDb = std::max(maxPowerDb, powerDb);
+        float maxPower = 1e-10f;
+        for (float v : powerFlat) {
+            if (v > maxPower) maxPower = v;
+        }
+        const float floorPower = std::max(maxPower * 1e-8f, 1e-10f);
+
+        std::vector<double> frameEnergy(static_cast<size_t>(numFrames), 0.0);
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int t = 0; t < numFrames; ++t) {
+            const float* spec = powerFlat.data() + static_cast<size_t>(t) * numFreqBins;
+            float peakLin = 0.0f;
+            double energySum = 0.0;
+            for (int k = 0; k < numFreqBins; ++k) {
+                float p = std::max(spec[k], floorPower);
+                float weightedP = p * aWeightLin[static_cast<size_t>(k)];
+                if (weightedP > peakLin) peakLin = weightedP;
+                energySum += static_cast<double>(weightedP);
             }
+            framePeakDb[static_cast<size_t>(t)] =
+                10.0f * std::log10(std::max(peakLin, 1e-20f));
+            frameEnergy[static_cast<size_t>(t)] = energySum;
         }
 
-        float minPowerDb = maxPowerDb - 80.0f;
-        std::vector<std::vector<float>> weightedDb(numFreqBins, std::vector<float>(numFrames, 0.0f));
-        for (int k = 0; k < numFreqBins; ++k) {
-            for (int t = 0; t < numFrames; ++t) {
-                float value = std::max(firstPowerDb[k][t], minPowerDb) + aWeightsDb[k];
-                weightedDb[k][t] = value;
-                allVals.push_back(value);
-            }
+        for (int t = 0; t < numFrames; ++t) {
+            loudnessCsum[static_cast<size_t>(t) + 1] =
+                loudnessCsum[static_cast<size_t>(t)] + frameEnergy[static_cast<size_t>(t)];
         }
-
-        float rawMedian = 0.0f;
-        if (!allVals.empty()) {
-            auto mid = allVals.begin() + allVals.size() / 2;
-            std::nth_element(allVals.begin(), mid, allVals.end());
-            rawMedian = *mid;  // raw median in dB domain (may be negative)
-        }
-        const float amin = 1e-10f;
-        float medianRef = std::max(rawMedian, amin);
-        LF_LOG("[analyze] step 4: weighted median raw=%.6f clippedRef=%.6f", rawMedian, medianRef);
-
-        float maxDb = -1e30f;
-        for (int k = 0; k < numFreqBins; ++k) {
-            for (int t = 0; t < numFrames; ++t) {
-                float value = logScale * (
-                    std::log(std::max(weightedDb[k][t], 1e-10f)) -
-                    std::log(medianRef));
-                powerDB[k][t] = value;
-                maxDb = std::max(maxDb, value);
-            }
-        }
-        float minDb = maxDb - 80.0f;
-        for (int k = 0; k < numFreqBins; ++k)
-            for (int t = 0; t < numFrames; ++t)
-                powerDB[k][t] = std::max(powerDB[k][t], minDb);
     }
-    LF_LOG("[analyze] step 4 done");
+
     t1 = std::chrono::high_resolution_clock::now();
-    LF_PERF("PowerDB", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+    LF_PERF("Loudness", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
     t0 = t1;
 
-    // 5. Beat detection
-    LF_LOG("[analyze] step 5: beat detection");
+    // 5. Beat & onset detection (aubio beats + spectral-flux onset peaks)
     BeatDetector beatDet;
     std::vector<int> beatFrames;
     float bpm = 120.0f;
     if (beatDet.init(config.hopSize, sampleRate)) {
         beatDet.detect(monoSignal, signalLen, beatFrames, bpm);
-    } else {
-        fprintf(stderr, "[loopfinder] WARN: aubio init failed, sampling pseudo-beats\n");
-        int step = std::max(1, numFrames / 200);
+    }
+
+    // Add spectral-flux onset peaks (fast PLP-like coverage without dense blind grid)
+    int minOnsetGap = std::max(4, static_cast<int>(0.08f * sampleRate / config.hopSize));
+    detectSpectralFluxOnsets(powerFlat.data(), numFreqBins, numFrames, minOnsetGap, beatFrames);
+
+    // Free powerFlat now that Chroma, Loudness, and Onsets are done
+    powerFlat.clear();
+    powerFlat.shrink_to_fit();
+
+    if (config.candidateFrameStep > 0) {
+        for (int i = 0; i < numFrames; i += config.candidateFrameStep)
+            beatFrames.push_back(i);
+    } else if (beatFrames.size() < 16) {
+        // Fallback for ambient / beatless tracks
+        int step = std::max(1, numFrames / 300);
         for (int i = 0; i < numFrames; i += step)
             beatFrames.push_back(i);
     }
-    std::sort(beatFrames.begin(), beatFrames.end());
-    beatFrames.erase(std::unique(beatFrames.begin(), beatFrames.end()), beatFrames.end());
-
-    {
-        std::vector<int> spacing;
-        for (size_t i = 1; i < beatFrames.size(); ++i)
-            spacing.push_back(beatFrames[i] - beatFrames[i - 1]);
-        if (!spacing.empty()) {
-            std::sort(spacing.begin(), spacing.end());
-            fprintf(stderr, "[loopfinder] beat spacing: min=%d med=%d max=%d count=%zu\n",
-                spacing.front(), spacing[spacing.size() / 2], spacing.back(), spacing.size());
-        }
-    }
-
-    int frameStep = std::max(1, config.candidateFrameStep);
-    for (int i = 0; i < numFrames; i += frameStep)
-        beatFrames.push_back(i);
-
-    int nBefore = static_cast<int>(beatFrames.size());
-    for (int i = 1; i < nBefore; ++i) {
-        int gap = beatFrames[i] - beatFrames[i - 1];
-        if (gap >= 8) {
-            beatFrames.push_back(beatFrames[i - 1] + gap / 2);
-        }
-    }
 
     std::sort(beatFrames.begin(), beatFrames.end());
     beatFrames.erase(std::unique(beatFrames.begin(), beatFrames.end()), beatFrames.end());
-    LF_LOG("[analyze] step 5 done: beats=%zu bpm=%.1f", beatFrames.size(), bpm);
+
     t1 = std::chrono::high_resolution_clock::now();
     LF_PERF("BeatDetect", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
     t0 = t1;
 
     // 6. Loop duration constraints
-    int totalFrames = stft.getNumFrames(signalLen);
-    int minLoopFrames = static_cast<int>(config.minDurationMultiplier * totalFrames);
+    int minLoopFrames = static_cast<int>(config.minDurationMultiplier * numFrames);
     if (config.minLoopDurationSec > 0.0f) {
         minLoopFrames = static_cast<int>(config.minLoopDurationSec * sampleRate / config.hopSize);
     }
     minLoopFrames = std::max(1, minLoopFrames);
 
-    int maxLoopFrames = totalFrames;
+    int maxLoopFrames = numFrames;
     if (config.maxLoopDurationSec > 0.0f) {
         maxLoopFrames = static_cast<int>(config.maxLoopDurationSec * sampleRate / config.hopSize);
     }
-    LF_LOG("[analyze] step 6: minLoopFrames=%d maxLoopFrames=%d", minLoopFrames, maxLoopFrames);
 
-    // 7. Find candidate pairs
-    LF_LOG("[analyze] step 7: findCandidatePairs");
+    // 7. Find candidate pairs (with automatic relaxed fallback if strict pass yields 0)
     std::vector<LoopPoint> candidates;
-    findCandidatePairs(chromagram, powerDB, beatFrames,
-                       minLoopFrames, maxLoopFrames, candidates);
+    findCandidatePairs(chromaFlat, numFrames, framePeakDb, beatFrames,
+                       minLoopFrames, maxLoopFrames, 0.0875f, 3.5f, candidates);
+    if (candidates.empty()) {
+        findCandidatePairs(chromaFlat, numFrames, framePeakDb, beatFrames,
+                           minLoopFrames, maxLoopFrames, 0.14f, 5.5f, candidates);
+    }
+
     t1 = std::chrono::high_resolution_clock::now();
     LF_PERF("findCandidates", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
     t0 = t1;
 
-    if (candidates.empty()) {
-        fprintf(stderr, "[loopfinder] no loop candidates found\n");
-        return results;
-    }
+    if (candidates.empty()) return results;
 
-    // 8. Score candidates
-    LF_LOG("[analyze] step 8: scoreCandidates");
-    scoreCandidates(chromagram, bpm, config.hopSize, sampleRate, candidates,
-                    config.endpointRefineRadius);
+    // 8. Score candidates (bidirectional chroma + boundary/macro loudness penalties)
+    scoreCandidates(chromaFlat, numFrames, loudnessCsum, bpm,
+                    config.hopSize, sampleRate, candidates);
+
     t1 = std::chrono::high_resolution_clock::now();
     LF_PERF("scoreCandidates", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
     t0 = t1;
 
-    // 9. Prioritize longer loops
-    if (config.prioritizeDuration) {
-        LF_LOG("[analyze] step 9: prioritizeDuration");
-        prioritizeDuration(candidates);
-        t1 = std::chrono::high_resolution_clock::now();
-        LF_PERF("prioritizeDuration", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+    // 9. Frame-level pre-dedup & cap before sample-level transition refinement
+    const int maxToRefine = std::max(200, config.topN * 20);
+    if (static_cast<int>(candidates.size()) > maxToRefine) {
+        candidates.resize(static_cast<size_t>(maxToRefine));
     }
 
-    // 10. Convert frame indices to sample indices
+    // 10. Convert to original sample coordinates & multi-channel transition refinement
     for (auto& lp : candidates) {
-        lp.loopStart = static_cast<int64_t>(lp.loopStart) * config.hopSize;
-        lp.loopEnd   = static_cast<int64_t>(lp.loopEnd) * config.hopSize;
-        lp.loopStart = nearestZeroCrossing(monoSignal, signalLen, sampleRate,
-                                            static_cast<int>(lp.loopStart));
-        lp.loopEnd   = nearestZeroCrossing(monoSignal, signalLen, sampleRate,
-                                            static_cast<int>(lp.loopEnd));
+        int64_t rawStart = static_cast<int64_t>(lp.loopStartFrame) * config.hopSize + trimStart;
+        int64_t rawEnd   = static_cast<int64_t>(lp.loopEndFrame) * config.hopSize + trimStart;
+        if (config.enableTransitionRefine && playbackInterleaved && playbackFrames >= 4) {
+            refineLoopTransition(playbackInterleaved, playbackFrames, playbackChannels,
+                                 sampleRate, rawStart, rawEnd, lp.loopStart, lp.loopEnd);
+        } else {
+            lp.loopStart = std::max<int64_t>(0, std::min(rawStart, std::max<int64_t>(0, playbackFrames - 1)));
+            lp.loopEnd   = std::max<int64_t>(0, std::min(rawEnd, std::max<int64_t>(0, playbackFrames - 1)));
+        }
     }
 
-    // 11. Return top N
+    // 11. Residual sample-level crackle penalty
+    if (config.enableTransitionRefine && playbackInterleaved && playbackFrames >= 4) {
+        float playbackPeak = 0.0f;
+        const size_t totalScalars = static_cast<size_t>(playbackFrames) * static_cast<size_t>(playbackChannels);
+        for (size_t i = 0; i < totalScalars; ++i) {
+            float a = std::abs(playbackInterleaved[i]);
+            if (a > playbackPeak) playbackPeak = a;
+        }
+        if (playbackPeak > 1e-8f) {
+            for (auto& lp : candidates) {
+                float excess = transitionCrackleExcess(
+                    playbackInterleaved, playbackFrames, playbackChannels,
+                    playbackPeak, lp.loopStart, lp.loopEnd);
+                if (excess > 0.0f) {
+                    lp.score = std::max(0.0f, lp.score - quadraticBoundedPenalty(
+                        excess, kCracklePenaltyCap, kCrackleRefExcess));
+                }
+            }
+            std::sort(candidates.begin(), candidates.end(),
+                      [](const LoopPoint& a, const LoopPoint& b) {
+                          if (a.score != b.score) return a.score > b.score;
+                          if (a.loudnessDiff != b.loudnessDiff) return a.loudnessDiff < b.loudnessDiff;
+                          return a.noteDiff < b.noteDiff;
+                      });
+        }
+    }
+
+    // 12. Sample-level proximity deduplication (+/- 50 ms)
+    int64_t dedupTolSamples = std::max<int64_t>(1, static_cast<int64_t>(std::llround(kDedupProximitySec * sampleRate)));
+    deduplicateSamplePairs(candidates, dedupTolSamples);
+
+    t1 = std::chrono::high_resolution_clock::now();
+    LF_PERF("refine+crackle", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+    t0 = t1;
+
+    // 13. Prioritize longer loops among near-tied top candidates
+    if (config.prioritizeDuration) {
+        prioritizeDuration(candidates);
+    }
+
+    // 14. Return top N
     int topN = std::min(config.topN, static_cast<int>(candidates.size()));
     results.assign(candidates.begin(), candidates.begin() + topN);
-    LF_LOG("[analyze] DONE topN=%d topScore=%.4f", topN,
-           results.empty() ? 0.0f : results[0].score);
     return results;
 }
 

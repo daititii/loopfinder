@@ -19,9 +19,11 @@ private:
     bool decodeMP3(const char* path, PCMData& out);
     bool decodeOGG(const char* path, PCMData& out);
 
-    void toMono(std::vector<float>& samples, int channels);
+    void finalizeFromInterleaved(std::vector<float>&& interleaved,
+                                 int sampleRate, int channels,
+                                 int64_t numFrames, PCMData& out);
     void normalize(std::vector<float>& samples);
-    void trimSilence(std::vector<float>& samples, int sampleRate, int& trimStart);
+    void trimSilence(std::vector<float>& samples, int64_t& trimStart);
 };
 
 } // namespace loopfinder

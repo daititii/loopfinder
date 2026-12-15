@@ -6,11 +6,12 @@
 namespace loopfinder {
 
 struct PCMData {
-    std::vector<float> samples;   // mono, normalized [-1, 1]
-    int   sampleRate = 0;
-    int   numChannels = 0;
-    int64_t totalSamples = 0;     // original total before trim
-    int   trimStart = 0;          // offset in original samples where trimmed audio starts
+    std::vector<float> samples;          // mono, normalized [-1, 1], silence-trimmed for analysis
+    std::vector<float> playbackSamples;  // interleaved [frame * numChannels + ch], original untrimmed audio
+    int     sampleRate = 0;
+    int     numChannels = 0;
+    int64_t totalSamples = 0;            // original total frames before trim
+    int64_t trimStart = 0;               // offset in original frames where trimmed audio starts
 };
 
 struct LoopPoint {

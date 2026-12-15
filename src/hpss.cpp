@@ -10,8 +10,12 @@
 #include <omp.h>
 #endif
 
+#ifdef LOOPFINDER_DEBUG
 #define HPSS_PERF(step, ms) \
     fprintf(stderr, "[loopfinder hpss] %s: %lld ms\n", step, (long long)(ms))
+#else
+#define HPSS_PERF(step, ms) ((void)0)
+#endif
 
 namespace loopfinder {
 
@@ -30,9 +34,9 @@ public:
     }
 
     void remove(float val) {
-        auto it = std::find(buf_.begin(), buf_.begin() + count_, val);
+        auto it = std::lower_bound(buf_.begin(), buf_.begin() + count_, val);
         int pos = static_cast<int>(it - buf_.begin());
-        if (pos < count_) {
+        if (pos < count_ && buf_[pos] == val) {
             for (int i = pos; i < count_ - 1; ++i) buf_[i] = buf_[i + 1];
             --count_;
         }

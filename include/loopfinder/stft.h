@@ -16,6 +16,10 @@ public:
     void computePower(const float* signal, int signalLen,
                       std::vector<std::vector<float>>& powerSpec,
                       int& numFreqBins, int& numFrames);
+    // Frame-major contiguous power spectrum: powerSpec[frame * numFreqBins + bin]
+    void computePowerFlat(const float* signal, int signalLen,
+                          std::vector<float>& powerSpec,
+                          int& numFreqBins, int& numFrames);
 
     int getNumFrames(int signalLen) const;
 

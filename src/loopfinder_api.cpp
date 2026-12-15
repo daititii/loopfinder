@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <string>
 
-static std::string g_lastError;
+static thread_local std::string g_lastError;
 
 int lf_analyze_file(const char* filepath, int topN,
                     lf_loop_point_t* outPoints, int capacity) {
@@ -24,13 +24,9 @@ int lf_analyze_file(const char* filepath, int topN,
     }
 
     loopfinder::LoopFinder::Config config;
-    config.topN = topN;
+    config.topN = std::max(1, topN);
 
-    auto results = loopfinder::LoopFinder().analyze(
-        audio.samples.data(),
-        static_cast<int>(audio.samples.size()),
-        audio.sampleRate,
-        config);
+    auto results = loopfinder::LoopFinder().analyze(audio, config);
 
     if (results.empty()) {
         g_lastError = "no loop points found";
@@ -39,8 +35,8 @@ int lf_analyze_file(const char* filepath, int topN,
 
     int count = std::min(capacity, static_cast<int>(results.size()));
     for (int i = 0; i < count; ++i) {
-        outPoints[i].loopStart    = results[i].loopStart + audio.trimStart;
-        outPoints[i].loopEnd      = results[i].loopEnd + audio.trimStart;
+        outPoints[i].loopStart    = results[i].loopStart;
+        outPoints[i].loopEnd      = results[i].loopEnd;
         outPoints[i].noteDiff     = results[i].noteDiff;
         outPoints[i].loudnessDiff = results[i].loudnessDiff;
         outPoints[i].score        = results[i].score;
@@ -52,4 +48,3 @@ int lf_analyze_file(const char* filepath, int topN,
 const char* lf_get_last_error() {
     return g_lastError.c_str();
 }
-

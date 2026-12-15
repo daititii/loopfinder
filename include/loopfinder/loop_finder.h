@@ -8,49 +8,58 @@ namespace loopfinder {
 class LoopFinder {
 public:
     struct Config {
-        float minDurationMultiplier = 0.35f;
-        float minLoopDurationSec    = 0.0f;
-        float maxLoopDurationSec    = 0.0f;
-        int   topN                  = 5;
-        int   nFFT                  = 2048;
-        int   hopSize               = 512;
-        // Dense grid fallback for PyMusicLooper-like PLP beat coverage.
-        // Step 4 keeps the default candidate set stable; use --grid=2 when
-        // diagnosing tracks whose PyMusicLooper beat frames fall between grid points.
-        int   candidateFrameStep    = 4;
-        bool  useHPSS               = true;
-        bool  prioritizeDuration    = true;
-        // 对已入围 top 候选做局部端点细化半径（帧数），0 关闭
-        int   endpointRefineRadius = 6;
+        float minDurationMultiplier  = 0.35f;
+        float minLoopDurationSec     = 0.0f;
+        float maxLoopDurationSec     = 0.0f;
+        int   topN                   = 5;
+        int   nFFT                   = 2048;
+        int   hopSize                = 512;
+        // 0 = aubio beats + spectral-flux onset peaks only.
+        // >0 = additionally overlay a frame grid every N frames (default 4 prevents
+        //      missing true loop points due to aubio beat-phase jitter).
+        int   candidateFrameStep     = 4;
+        bool  useHPSS                = false;
+        bool  prioritizeDuration     = true;
+        // Sub-frame FFT phase alignment + multi-channel minimum-crackle refinement.
+        bool  enableTransitionRefine = true;
     };
 
     LoopFinder() = default;
 
+    // Preferred entry point: uses mono trimmed audio for analysis and original
+    // multi-channel playbackSamples for seamless transition refinement.
+    // Returned loopStart / loopEnd are exact sample indices in the original file.
+    std::vector<LoopPoint> analyze(const PCMData& audio, const Config& config);
+
+    // Legacy entry point: analyzes mono signal directly (no multi-channel data).
+    // Returned loopStart / loopEnd are relative to monoSignal.
     std::vector<LoopPoint> analyze(const float* monoSignal, int signalLen,
                                    int sampleRate, const Config& config);
 
 private:
-    void findCandidatePairs(const std::vector<std::vector<float>>& chroma,
-                            const std::vector<std::vector<float>>& powerDB,
+    std::vector<LoopPoint> analyzeImpl(const float* monoSignal, int signalLen,
+                                       const float* playbackInterleaved,
+                                       int64_t playbackFrames, int playbackChannels,
+                                       int64_t trimStart, int sampleRate,
+                                       const Config& config);
+
+    void findCandidatePairs(const std::vector<float>& chromaFlat, int numFrames,
+                            const std::vector<float>& framePeakDb,
                             const std::vector<int>& beats,
                             int minLoopFrames, int maxLoopFrames,
+                            float noteDevThreshold, float maxLoudnessDiffDb,
                             std::vector<LoopPoint>& candidates);
 
-    void scoreCandidates(const std::vector<std::vector<float>>& chroma,
+    void scoreCandidates(const std::vector<float>& chromaFlat, int numFrames,
+                         const std::vector<double>& loudnessCsum,
                          float bpm, int hopSize, int sampleRate,
-                         std::vector<LoopPoint>& candidates,
-                         int endpointRefineRadius);
+                         std::vector<LoopPoint>& candidates);
 
     void prioritizeDuration(std::vector<LoopPoint>& candidates);
 
-    static float cosineSimilarity(const float* a, const float* b, int len);
-    static float dotProduct(const float* a, const float* b, int len);
-    static float vectorNorm(const float* v, int len);
+    static float dotProduct12(const float* a, const float* b);
+    static float vectorNorm12(const float* v);
     static void  geometricWeights(int len, float* weights, float start, float stop);
-    static float waveformContinuity(const float* signal, int signalLen,
-                                     int startSample, int endSample,
-                                     int windowLen);
-    static void  normalizeChroma(std::vector<std::vector<float>>& chroma);
 };
 
 } // namespace loopfinder

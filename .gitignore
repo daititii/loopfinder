@@ -23,9 +23,10 @@ cmake-build-*/
 *.sln.docstates
 *.slnx
 
-# Local tools & reference
+# Local tools, reference & test audio
 .codegraph/
 _ref/
+_m/
 
 # OS
 .DS_Store

@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -10,46 +11,46 @@ JNIEXPORT jobjectArray JNICALL
 Java_com_cpu_seamlessloopmobile_jni_NativeAudio_analyzeLoopPoints(
     JNIEnv* env, jclass /*clazz*/, jstring filePath, jint topN)
 {
-    // 1. Get file path from jstring
+    if (!filePath) {
+        jclass exClass = env->FindClass("java/lang/IllegalArgumentException");
+        if (exClass) env->ThrowNew(exClass, "filePath is null");
+        return nullptr;
+    }
+
     const char* pathCStr = env->GetStringUTFChars(filePath, nullptr);
     if (!pathCStr) return nullptr;
     std::string path(pathCStr);
     env->ReleaseStringUTFChars(filePath, pathCStr);
 
-    // 2. Call the C API — handles decode + analyze + trim offset in one call
     int capacity = std::max(1, static_cast<int>(topN));
     std::vector<lf_loop_point_t> points(static_cast<size_t>(capacity));
 
-    int count = lf_analyze_file(path.c_str(), topN, points.data(), capacity);
-    if (count <= 0) {
-        // Report error (best effort) and return null
+    int count = lf_analyze_file(path.c_str(), capacity, points.data(), capacity);
+    if (count < 0) {
         const char* err = lf_get_last_error();
-        if (err && err[0]) {
-            jclass exClass = env->FindClass("java/lang/RuntimeException");
-            if (exClass) env->ThrowNew(exClass, err);
-        }
+        jclass exClass = env->FindClass("java/lang/RuntimeException");
+        if (exClass) env->ThrowNew(exClass, (err && err[0]) ? err : "loop analysis failed");
         return nullptr;
     }
 
-    // 3. Find LoopPoint Java class and constructor (JJFFF)V
     jclass loopPointClass = env->FindClass("com/cpu/seamlessloopmobile/jni/LoopPoint");
     if (!loopPointClass) return nullptr;
 
     jmethodID constructor = env->GetMethodID(loopPointClass, "<init>", "(JJFFF)V");
     if (!constructor) return nullptr;
 
-    // 4. Create Java array of LoopPoint
     jobjectArray result = env->NewObjectArray(count, loopPointClass, nullptr);
     if (!result) return nullptr;
 
     for (int i = 0; i < count; ++i) {
         jobject lpObj = env->NewObject(
             loopPointClass, constructor,
-            static_cast<jlong>(points[i].loopStart),
-            static_cast<jlong>(points[i].loopEnd),
-            static_cast<jfloat>(points[i].noteDiff),
-            static_cast<jfloat>(points[i].loudnessDiff),
-            static_cast<jfloat>(points[i].score));
+            static_cast<jlong>(points[static_cast<size_t>(i)].loopStart),
+            static_cast<jlong>(points[static_cast<size_t>(i)].loopEnd),
+            static_cast<jfloat>(points[static_cast<size_t>(i)].noteDiff),
+            static_cast<jfloat>(points[static_cast<size_t>(i)].loudnessDiff),
+            static_cast<jfloat>(points[static_cast<size_t>(i)].score));
+        if (!lpObj) return nullptr;
         env->SetObjectArrayElement(result, i, lpObj);
         env->DeleteLocalRef(lpObj);
     }

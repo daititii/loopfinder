@@ -12,6 +12,12 @@ public:
                  int sampleRate, int nFFT,
                  std::vector<std::vector<float>>& chromagram);
 
+    // Frame-major input powerSpec[frame * numFreqBins + bin]
+    // Frame-major output chromagram[frame * 12 + c]
+    void extractFlat(const float* powerSpec, int numFreqBins, int numFrames,
+                     int sampleRate, int nFFT,
+                     std::vector<float>& chromagram);
+
     int numFrames() const { return numFrames_; }
 
 private:
