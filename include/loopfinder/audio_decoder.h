@@ -11,6 +11,9 @@ public:
 
     bool decode(const char* filepath, PCMData& out);
 
+    static void normalize(std::vector<float>& samples);
+    static void trimSilence(std::vector<float>& samples, int64_t& trimStart);
+
 private:
     static AudioFormat detectFormat(const char* filepath);
 
@@ -22,8 +25,6 @@ private:
     void finalizeFromInterleaved(std::vector<float>&& interleaved,
                                  int sampleRate, int channels,
                                  int64_t numFrames, PCMData& out);
-    void normalize(std::vector<float>& samples);
-    void trimSilence(std::vector<float>& samples, int64_t& trimStart);
 };
 
 } // namespace loopfinder

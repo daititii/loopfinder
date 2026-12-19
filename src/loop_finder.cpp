@@ -1,4 +1,5 @@
 #include "loopfinder/loop_finder.h"
+#include "loopfinder/audio_decoder.h"
 #include "loopfinder/beat_detector.h"
 #include "loopfinder/chroma.h"
 #include "loopfinder/hpss.h"
@@ -840,6 +841,36 @@ std::vector<LoopPoint> LoopFinder::analyze(const PCMData& audio, const Config& c
                        static_cast<int>(audio.samples.size()),
                        playbackPtr, playbackFrames, playbackChannels,
                        trimStart, audio.sampleRate, config);
+}
+
+std::vector<LoopPoint> LoopFinder::analyzePCM(const float* interleavedPcm, int64_t numFrames,
+                                              int sampleRate, int channels,
+                                              const Config& config) {
+    if (!interleavedPcm || numFrames <= 0 || sampleRate <= 0 || channels <= 0) return {};
+
+    std::vector<float> mono(static_cast<size_t>(numFrames));
+    if (channels == 1) {
+        std::copy(interleavedPcm, interleavedPcm + numFrames, mono.begin());
+    } else {
+        const float invCh = 1.0f / static_cast<float>(channels);
+        for (int64_t i = 0; i < numFrames; ++i) {
+            float sum = 0.0f;
+            const float* frame = interleavedPcm + static_cast<size_t>(i) * channels;
+            for (int ch = 0; ch < channels; ++ch)
+                sum += frame[ch];
+            mono[static_cast<size_t>(i)] = sum * invCh;
+        }
+    }
+
+    int64_t trimStart = 0;
+    AudioDecoder::normalize(mono);
+    AudioDecoder::trimSilence(mono, trimStart);
+    if (mono.empty()) return {};
+
+    return analyzeImpl(mono.data(),
+                       static_cast<int>(mono.size()),
+                       interleavedPcm, numFrames, channels,
+                       trimStart, sampleRate, config);
 }
 
 std::vector<LoopPoint> LoopFinder::analyze(const float* monoSignal, int signalLen,

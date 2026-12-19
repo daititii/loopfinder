@@ -91,9 +91,15 @@ target_link_libraries(loopfinder PRIVATE
     aubio
 )
 
-find_package(OpenMP)
-if(OpenMP_CXX_FOUND)
-    target_link_libraries(loopfinder PRIVATE OpenMP::OpenMP_CXX)
+if(BUILD_FOR_ANDROID)
+    # Link libomp statically on Android so apps don't need to bundle libomp.so
+    target_compile_options(loopfinder PRIVATE -fopenmp)
+    target_link_options(loopfinder PRIVATE -fopenmp -static-openmp)
+else()
+    find_package(OpenMP)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(loopfinder PRIVATE OpenMP::OpenMP_CXX)
+    endif()
 endif()
 
 if(BUILD_FOR_ANDROID)

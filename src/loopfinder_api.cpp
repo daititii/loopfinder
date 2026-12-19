@@ -45,6 +45,40 @@ int lf_analyze_file(const char* filepath, int topN,
     return count;
 }
 
+int lf_analyze_pcm(const float* interleavedPcm, int64_t numFrames,
+                   int sampleRate, int channels, int topN,
+                   lf_loop_point_t* outPoints, int capacity) {
+    g_lastError.clear();
+
+    if (!interleavedPcm || numFrames <= 0 || sampleRate <= 0 ||
+        channels <= 0 || !outPoints || capacity <= 0) {
+        g_lastError = "invalid arguments";
+        return -1;
+    }
+
+    loopfinder::LoopFinder::Config config;
+    config.topN = std::max(1, topN);
+
+    auto results = loopfinder::LoopFinder().analyzePCM(
+        interleavedPcm, numFrames, sampleRate, channels, config);
+
+    if (results.empty()) {
+        g_lastError = "no loop points found";
+        return 0;
+    }
+
+    int count = std::min(capacity, static_cast<int>(results.size()));
+    for (int i = 0; i < count; ++i) {
+        outPoints[i].loopStart    = results[i].loopStart;
+        outPoints[i].loopEnd      = results[i].loopEnd;
+        outPoints[i].noteDiff     = results[i].noteDiff;
+        outPoints[i].loudnessDiff = results[i].loudnessDiff;
+        outPoints[i].score        = results[i].score;
+    }
+
+    return count;
+}
+
 const char* lf_get_last_error() {
     return g_lastError.c_str();
 }

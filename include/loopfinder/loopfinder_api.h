@@ -32,6 +32,16 @@ LOOPFINDER_API int lf_analyze_file(
     int capacity
 );
 
+LOOPFINDER_API int lf_analyze_pcm(
+    const float* interleavedPcm,
+    int64_t numFrames,
+    int sampleRate,
+    int channels,
+    int topN,
+    lf_loop_point_t* outPoints,
+    int capacity
+);
+
 LOOPFINDER_API const char* lf_get_last_error();
 
 #ifdef __cplusplus

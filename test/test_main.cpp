@@ -6,6 +6,7 @@
 
 #include "loopfinder/audio_decoder.h"
 #include "loopfinder/loop_finder.h"
+#include "loopfinder/loopfinder_api.h"
 
 namespace {
 
@@ -42,6 +43,7 @@ int main(int argc, char** argv) {
 
     LoopFinder::Config config;
     config.topN = 5;
+    bool usePcmApi = false;
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--hpss") config.useHPSS = true;
@@ -49,12 +51,34 @@ int main(int argc, char** argv) {
         if (arg == "--no-refine") config.enableTransitionRefine = false;
         if (arg == "--duration-priority") config.prioritizeDuration = true;
         if (arg == "--no-duration-priority") config.prioritizeDuration = false;
+        if (arg == "--pcm") usePcmApi = true;
         if (arg.rfind("--grid=", 0) == 0) config.candidateFrameStep = std::stoi(arg.substr(7));
         if (arg.rfind("--top=", 0) == 0) config.topN = std::stoi(arg.substr(6));
     }
 
-    LoopFinder finder;
-    auto results = finder.analyze(audio, config);
+    std::vector<LoopPoint> results;
+    if (usePcmApi) {
+        std::vector<lf_loop_point_t> pts(static_cast<size_t>(std::max(1, config.topN)));
+        int cnt = lf_analyze_pcm(audio.playbackSamples.data(), audio.totalSamples,
+                                 audio.sampleRate, audio.numChannels,
+                                 config.topN, pts.data(), static_cast<int>(pts.size()));
+        if (cnt < 0) {
+            std::cerr << "lf_analyze_pcm failed: " << lf_get_last_error() << "\n";
+            return 1;
+        }
+        for (int i = 0; i < cnt; ++i) {
+            LoopPoint lp;
+            lp.loopStart    = pts[static_cast<size_t>(i)].loopStart;
+            lp.loopEnd      = pts[static_cast<size_t>(i)].loopEnd;
+            lp.noteDiff     = pts[static_cast<size_t>(i)].noteDiff;
+            lp.loudnessDiff = pts[static_cast<size_t>(i)].loudnessDiff;
+            lp.score        = pts[static_cast<size_t>(i)].score;
+            results.push_back(lp);
+        }
+    } else {
+        LoopFinder finder;
+        results = finder.analyze(audio, config);
+    }
 
     auto tEnd = std::chrono::high_resolution_clock::now();
     auto decodeMs  = std::chrono::duration_cast<std::chrono::milliseconds>(tDecode - tStart).count();

@@ -101,12 +101,17 @@ data class LoopPoint(
 )
 
 class NativeAudio {
+    // 文件路径入口
     external fun analyzeLoopPoints(filePath: String, topN: Int): Array<LoopPoint>
+
+    // 内存交错 float32 PCM 入口
+    // 返回 [a0, b0, a1, b1, ...]，单位是采样帧号（相对 pcm 开头）
+    external fun findLoopPoints(pcm: FloatArray, sampleRate: Int, channels: Int, topN: Int): LongArray
 }
 ```
 
 - 解码失败或参数非法时抛出 `RuntimeException` / `IllegalArgumentException`。
-- 正常分析但未找到合适循环点时返回空数组 `emptyArray()`。
+- 正常分析但未找到合适循环点时返回空数组 `emptyArray()` / `longArrayOf()`。
 
 ## 算法流水线
 

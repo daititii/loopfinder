@@ -31,6 +31,12 @@ public:
     // Returned loopStart / loopEnd are exact sample indices in the original file.
     std::vector<LoopPoint> analyze(const PCMData& audio, const Config& config);
 
+    // In-memory interleaved float32 PCM entry point (zero-copy for playback buffer).
+    // Returned loopStart / loopEnd are exact sample frame indices relative to pcm start.
+    std::vector<LoopPoint> analyzePCM(const float* interleavedPcm, int64_t numFrames,
+                                      int sampleRate, int channels,
+                                      const Config& config);
+
     // Legacy entry point: analyzes mono signal directly (no multi-channel data).
     // Returned loopStart / loopEnd are relative to monoSignal.
     std::vector<LoopPoint> analyze(const float* monoSignal, int signalLen,
