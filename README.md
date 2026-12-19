@@ -15,7 +15,7 @@ loopfinder/
 │   ├── stft.h                      # 帧主序连续内存 STFT (KissFFT + OpenMP)
 │   ├── hpss.h                      # 可选谐波/打击乐分离 (默认关闭)
 │   ├── chroma.h                    # 稀疏 Chroma 色度特征提取 (OpenMP)
-│   ├── beat_detector.h             # 节拍检测 (aubio)
+│   ├── beat_detector.h             # 自研零依赖节拍与 BPM 跟踪器 (Ellis DP + 自相关)
 │   ├── loop_finder.h               # 核心循环查找、听感评分与多声道无缝细化
 │   └── loopfinder_api.h            # 线程安全 C API (FFI / CGo / Python ctypes 友好)
 ├── src/
@@ -24,21 +24,19 @@ loopfinder/
 │   └── jni_main.cpp                # Android JNI 入口点
 ├── test/
 │   └── test_main.cpp               # 桌面端测试 CLI
-└── third_party/                    # 第三方库源码
+└── third_party/                    # 第三方库源码 (全部为 MIT / BSD / Public Domain 宽松协议)
     ├── dr_wav.h, dr_flac.h, dr_mp3.h
     ├── stb_vorbis.c, stb_vorbis_impl.c
-    ├── kiss_fft.h/c, kiss_fftr.h/c, _kiss_fft_guts.h
-    └── aubio/                      # aubio 源码（自带 Ooura FFT，零外部依赖）
+    └── kiss_fft.h/c, kiss_fftr.h/c, _kiss_fft_guts.h
 ```
 
 ## 第三方库依赖
 
-| 库 | 所需文件 | 来源 |
-|---|---|---|
-| **dr_libs** | `dr_wav.h`, `dr_flac.h`, `dr_mp3.h` | https://github.com/mackron/dr_libs |
-| **stb** | `stb_vorbis.c` | https://github.com/nothings/stb |
-| **KissFFT** | `kiss_fft.h/c`, `kiss_fftr.h/c`, `_kiss_fft_guts.h` | https://github.com/mborgerding/kissfft |
-| **aubio** | 源码位于 `third_party/aubio/` | https://github.com/aubio/aubio |
+| 库 | 所需文件 | 协议 | 来源 |
+|---|---|---|---|
+| **dr_libs** | `dr_wav.h`, `dr_flac.h`, `dr_mp3.h` | Public Domain / MIT-0 | https://github.com/mackron/dr_libs |
+| **stb** | `stb_vorbis.c` | Public Domain / MIT | https://github.com/nothings/stb |
+| **KissFFT** | `kiss_fft.h/c`, `kiss_fftr.h/c`, `_kiss_fft_guts.h` | BSD-3-Clause | https://github.com/mborgerding/kissfft |
 
 ## 构建
 
@@ -61,7 +59,7 @@ build/Release/loopfinder_test.exe path/to/audio.flac
 # 指定返回前 N 个候选（默认 5）
 build/Release/loopfinder_test.exe path/to/audio.flac --top=5
 
-# 调整候选网格步长（默认 4；设为 0 仅使用 aubio 节拍 + 频谱通量瞬态峰值）
+# 调整候选网格步长（默认 4；设为 0 仅使用 DP 节拍 + 频谱通量瞬态峰值）
 build/Release/loopfinder_test.exe path/to/audio.flac --grid=0
 
 # 开启 HPSS 谐波分离（默认关闭）
@@ -123,7 +121,7 @@ class NativeAudio {
 功率谱 (|S|²)
     ├─→ 稀疏 Chroma filterbank (OpenMP, L∞ 归一化)
     ├─→ 真正的 A 加权响度特征 (1D 帧峰值 dB + 1D 能量前缀和，无 2D powerDB 内存开销)
-    └─→ 频谱通量瞬态峰值 ∪ aubio 节拍检测 ∪ 稀疏网格 (默认 step=4)
+    └─→ 复用功率谱进行自相关 BPM + Ellis DP 节拍跟踪 ∪ 瞬态峰值 ∪ 稀疏网格 (默认 step=4)
     ↓
 候选对枚举 (动态 Chroma 距离阈值 0.0875 + A 加权响度差 <= 3.5 dB，无结果时自动放宽兜底)
     ↓

@@ -4,19 +4,27 @@
 
 namespace loopfinder {
 
+// Self-contained beat & tempo tracker (Ellis DP beat tracking + autocorrelation tempo),
+// zero external dependencies (replaces aubio).
 class BeatDetector {
 public:
     BeatDetector() = default;
-    ~BeatDetector();
+    ~BeatDetector() = default;
 
     bool init(int hopSize, int sampleRate);
+
+    // Direct detection from already-computed frame-major STFT power spectrum:
+    // powerSpec[frame * numFreqBins + bin]. Zero extra FFT overhead.
+    bool detectFromPowerSpec(const float* powerSpec, int numFreqBins, int numFrames,
+                             int sampleRate, int nFFT,
+                             std::vector<int>& beatFrames, float& bpm) const;
+
+    // Convenience overload from mono PCM (computes STFT internally).
     bool detect(const float* monoSignal, int signalLen,
-                std::vector<int>& beatFrames, float& bpm);
+                std::vector<int>& beatFrames, float& bpm) const;
 
-    int hopSize_ = 512;
-
-private:
-    void* tempo_ = nullptr;  // aubio_tempo_t (opaque)
+    int hopSize_    = 512;
+    int sampleRate_ = 44100;
 };
 
 } // namespace loopfinder

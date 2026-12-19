@@ -25,36 +25,6 @@ add_library(kissfft STATIC
 )
 target_include_directories(kissfft PUBLIC ${CMAKE_SOURCE_DIR}/third_party)
 
-# ============ aubio ============
-set(AUBIO_SRC_DIR ${CMAKE_SOURCE_DIR}/third_party/aubio/src)
-
-file(GLOB_RECURSE AUBIO_SOURCES ${AUBIO_SRC_DIR}/*.c)
-
-add_library(aubio STATIC ${AUBIO_SOURCES})
-
-target_include_directories(aubio PUBLIC ${AUBIO_SRC_DIR})
-
-target_compile_definitions(aubio PUBLIC
-    HAVE_CONFIG_H
-    HAVE_STDLIB_H
-    HAVE_STDIO_H
-    HAVE_MATH_H
-    HAVE_STRING_H
-    HAVE_LIMITS_H
-    HAVE_STDARG_H
-    HAVE_C99_VARARGS_MACROS
-)
-
-if(NOT MSVC AND NOT APPLE)
-    target_link_libraries(aubio PRIVATE m)
-endif()
-
-if(MSVC)
-    target_compile_options(aubio PRIVATE /W0)
-else()
-    target_compile_options(aubio PRIVATE -w)
-endif()
-
 # ============ loopfinder ============
 set(LOOPFINDER_SRC
     src/audio_decoder.cpp
@@ -79,7 +49,6 @@ set_target_properties(loopfinder PROPERTIES
 target_include_directories(loopfinder PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/third_party
-    ${AUBIO_SRC_DIR}
 )
 
 target_compile_definitions(loopfinder PRIVATE LOOPFINDER_EXPORTS)
@@ -88,7 +57,6 @@ target_link_libraries(loopfinder PRIVATE
     dr_libs
     stb_vorbis
     kissfft
-    aubio
 )
 
 if(BUILD_FOR_ANDROID)

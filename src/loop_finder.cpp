@@ -131,61 +131,6 @@ float macroLoudnessCliffDb(int b1, int b2, const std::vector<double>& csum, int 
     return dCross;
 }
 
-// Compute spectral-flux onset peak frames directly from frame-major power spectrum.
-void detectSpectralFluxOnsets(const float* powerSpec, int numFreqBins, int numFrames,
-                              int minGapFrames, std::vector<int>& outFrames) {
-    if (!powerSpec || numFreqBins <= 1 || numFrames < 4) return;
-
-    std::vector<float> flux(static_cast<size_t>(numFrames), 0.0f);
-    std::vector<float> prevLog(static_cast<size_t>(numFreqBins), 0.0f);
-
-    for (int k = 1; k < numFreqBins; ++k)
-        prevLog[static_cast<size_t>(k)] = std::log1p(powerSpec[k]);
-
-    for (int t = 1; t < numFrames; ++t) {
-        const float* cur = powerSpec + static_cast<size_t>(t) * numFreqBins;
-        float sum = 0.0f;
-        for (int k = 1; k < numFreqBins; ++k) {
-            float v = std::log1p(cur[k]);
-            float diff = v - prevLog[static_cast<size_t>(k)];
-            if (diff > 0.0f) sum += diff;
-            prevLog[static_cast<size_t>(k)] = v;
-        }
-        flux[static_cast<size_t>(t)] = sum;
-    }
-
-    // Prefix sums for fast adaptive local mean & variance (~1s window -> radius 20 frames)
-    std::vector<double> csum(static_cast<size_t>(numFrames) + 1, 0.0);
-    std::vector<double> csum2(static_cast<size_t>(numFrames) + 1, 0.0);
-    for (int t = 0; t < numFrames; ++t) {
-        double v = flux[static_cast<size_t>(t)];
-        csum[static_cast<size_t>(t) + 1]  = csum[static_cast<size_t>(t)] + v;
-        csum2[static_cast<size_t>(t) + 1] = csum2[static_cast<size_t>(t)] + v * v;
-    }
-
-    constexpr int kRadius = 20;
-    int lastPicked = -minGapFrames;
-    for (int t = 2; t < numFrames - 2; ++t) {
-        float v = flux[static_cast<size_t>(t)];
-        if (v < flux[static_cast<size_t>(t - 1)] || v <= flux[static_cast<size_t>(t + 1)])
-            continue;
-        if (v < flux[static_cast<size_t>(t - 2)] || v < flux[static_cast<size_t>(t + 2)])
-            continue;
-
-        int lo = std::max(0, t - kRadius);
-        int hi = std::min(numFrames, t + kRadius + 1);
-        double cnt = static_cast<double>(hi - lo);
-        double mean = (csum[static_cast<size_t>(hi)] - csum[static_cast<size_t>(lo)]) / cnt;
-        double var  = (csum2[static_cast<size_t>(hi)] - csum2[static_cast<size_t>(lo)]) / cnt - mean * mean;
-        double stdDev = std::sqrt(std::max(0.0, var));
-
-        if (v > static_cast<float>(mean + 0.6 * stdDev) && (t - lastPicked) >= minGapFrames) {
-            outFrames.push_back(t);
-            lastPicked = t;
-        }
-    }
-}
-
 // ---- Multi-channel sample-level transition refinement & crackle detection ----
 
 float transitionDiscontinuityCost(const float* audio, int channels, int64_t s, int64_t e) {
@@ -1000,19 +945,16 @@ std::vector<LoopPoint> LoopFinder::analyzeImpl(const float* monoSignal, int sign
     LF_PERF("Loudness", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
     t0 = t1;
 
-    // 5. Beat & onset detection (aubio beats + spectral-flux onset peaks)
+    // 5. Beat & onset detection directly from powerSpec (zero extra FFT, no aubio)
     BeatDetector beatDet;
     std::vector<int> beatFrames;
     float bpm = 120.0f;
     if (beatDet.init(config.hopSize, sampleRate)) {
-        beatDet.detect(monoSignal, signalLen, beatFrames, bpm);
+        beatDet.detectFromPowerSpec(powerFlat.data(), numFreqBins, numFrames,
+                                    sampleRate, config.nFFT, beatFrames, bpm);
     }
 
-    // Add spectral-flux onset peaks (fast PLP-like coverage without dense blind grid)
-    int minOnsetGap = std::max(4, static_cast<int>(0.08f * sampleRate / config.hopSize));
-    detectSpectralFluxOnsets(powerFlat.data(), numFreqBins, numFrames, minOnsetGap, beatFrames);
-
-    // Free powerFlat now that Chroma, Loudness, and Onsets are done
+    // Free powerFlat now that Chroma, Loudness, and Beat/Onset detection are done
     powerFlat.clear();
     powerFlat.shrink_to_fit();
 
