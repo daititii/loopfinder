@@ -149,3 +149,7 @@ class NativeAudio {
 - 交互式 CLI
 - M4A/AAC 解码 (dr_libs 不支持)
 - FFmpeg 集成
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE) 开源；内嵌第三方库许可证声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
