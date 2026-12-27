@@ -52,6 +52,19 @@ bool BeatDetector::detectFromPowerSpec(const float* powerSpec, int numFreqBins, 
         flux[static_cast<size_t>(t)] = sum;
     }
 
+    return detectFromFlux(flux, sampleRate, beatFrames, bpm);
+}
+
+bool BeatDetector::detectFromFlux(const std::vector<float>& flux, int sampleRate,
+                                  std::vector<int>& beatFrames, float& bpm) const {
+    beatFrames.clear();
+    bpm = 120.0f;
+
+    const int numFrames = static_cast<int>(flux.size());
+    if (numFrames < 8 || sampleRate <= 0 || hopSize_ <= 0) {
+        return false;
+    }
+
     // Local mean subtraction & half-wave rectification (prefix sums for O(N))
     std::vector<double> csum(static_cast<size_t>(numFrames) + 1, 0.0);
     std::vector<double> csum2(static_cast<size_t>(numFrames) + 1, 0.0);

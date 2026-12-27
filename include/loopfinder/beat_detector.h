@@ -13,6 +13,10 @@ public:
 
     bool init(int hopSize, int sampleRate);
 
+    // Direct detection from precomputed 1D spectral-flux curve (used by fused STFT pass).
+    bool detectFromFlux(const std::vector<float>& flux, int sampleRate,
+                        std::vector<int>& beatFrames, float& bpm) const;
+
     // Direct detection from already-computed frame-major STFT power spectrum:
     // powerSpec[frame * numFreqBins + bin]. Zero extra FFT overhead.
     bool detectFromPowerSpec(const float* powerSpec, int numFreqBins, int numFrames,

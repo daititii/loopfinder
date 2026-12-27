@@ -4,12 +4,13 @@
 #include "loopfinder/chroma.h"
 #include "loopfinder/hpss.h"
 #include "loopfinder/stft.h"
-#include "kiss_fftr.h"
+#include "pffft.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <unordered_map>
 
@@ -235,37 +236,49 @@ void refinePairJoint(const float* audio, int64_t nFrames, int channels,
 
 struct RefineScratch {
     int cachedNFFT = 0;
-    kiss_fftr_cfg fwd = nullptr;
-    kiss_fftr_cfg inv = nullptr;
-    std::vector<float> tpl;
-    std::vector<float> src;
+    pffft::PFFFT_Setup* setup = nullptr;
+    float* tpl   = nullptr;
+    float* src   = nullptr;
+    float* fSrc  = nullptr;
+    float* fTpl  = nullptr;
+    float* fProd = nullptr;
+    float* cc    = nullptr;
+    float* work  = nullptr;
     std::vector<double> srcSq;
-    std::vector<kiss_fft_cpx> fSrc;
-    std::vector<kiss_fft_cpx> fTpl;
-    std::vector<kiss_fft_cpx> fProd;
-    std::vector<float> cc;
 
-    ~RefineScratch() {
-        if (fwd) kiss_fftr_free(fwd);
-        if (inv) kiss_fftr_free(inv);
+    void release() {
+        if (setup) { pffft::pffft_destroy_setup(setup); setup = nullptr; }
+        if (tpl)   { pffft::pffft_aligned_free(tpl);   tpl   = nullptr; }
+        if (src)   { pffft::pffft_aligned_free(src);   src   = nullptr; }
+        if (fSrc)  { pffft::pffft_aligned_free(fSrc);  fSrc  = nullptr; }
+        if (fTpl)  { pffft::pffft_aligned_free(fTpl);  fTpl  = nullptr; }
+        if (fProd) { pffft::pffft_aligned_free(fProd); fProd = nullptr; }
+        if (cc)    { pffft::pffft_aligned_free(cc);    cc    = nullptr; }
+        if (work)  { pffft::pffft_aligned_free(work);  work  = nullptr; }
+        cachedNFFT = 0;
     }
 
+    ~RefineScratch() { release(); }
+
     bool ensureFFT(int nFFT) {
-        if (cachedNFFT == nFFT && fwd && inv) return true;
-        if (fwd) { kiss_fftr_free(fwd); fwd = nullptr; }
-        if (inv) { kiss_fftr_free(inv); inv = nullptr; }
-        cachedNFFT = 0;
-        fwd = kiss_fftr_alloc(nFFT, 0, nullptr, nullptr);
-        inv = kiss_fftr_alloc(nFFT, 1, nullptr, nullptr);
-        if (!fwd || !inv) return false;
+        if (cachedNFFT == nFFT && setup) return true;
+        release();
+        if (nFFT < 32 || (nFFT % 32) != 0) return false;
+        setup = pffft::pffft_new_setup(nFFT, pffft::PFFFT_REAL);
+        if (!setup) return false;
+        const size_t bytes = static_cast<size_t>(nFFT) * sizeof(float);
+        tpl   = static_cast<float*>(pffft::pffft_aligned_malloc(bytes));
+        src   = static_cast<float*>(pffft::pffft_aligned_malloc(bytes));
+        fSrc  = static_cast<float*>(pffft::pffft_aligned_malloc(bytes));
+        fTpl  = static_cast<float*>(pffft::pffft_aligned_malloc(bytes));
+        fProd = static_cast<float*>(pffft::pffft_aligned_malloc(bytes));
+        cc    = static_cast<float*>(pffft::pffft_aligned_malloc(bytes));
+        work  = static_cast<float*>(pffft::pffft_aligned_malloc(bytes));
+        if (!tpl || !src || !fSrc || !fTpl || !fProd || !cc || !work) {
+            release();
+            return false;
+        }
         cachedNFFT = nFFT;
-        int nBins = nFFT / 2 + 1;
-        tpl.resize(static_cast<size_t>(nFFT));
-        src.resize(static_cast<size_t>(nFFT));
-        fSrc.resize(static_cast<size_t>(nBins));
-        fTpl.resize(static_cast<size_t>(nBins));
-        fProd.resize(static_cast<size_t>(nBins));
-        cc.resize(static_cast<size_t>(nFFT));
         return true;
     }
 };
@@ -299,12 +312,12 @@ void refineLoopTransition(const float* audio, int64_t nFrames, int channels,
         int halfWin = static_cast<int>(halfWin64);
         int tplLen  = 2 * halfWin;
         int srcLen  = 2 * (halfWin + maxLag);
-        int nFFT    = nextPow2(srcLen + tplLen - 1);
-        int nBins   = nFFT / 2 + 1;
+        int nFFT    = std::max(32, nextPow2(srcLen + tplLen - 1));
+        int halfFFT = nFFT / 2;
 
         if (scratch.ensureFFT(nFFT)) {
-            std::fill(scratch.tpl.begin(), scratch.tpl.end(), 0.0f);
-            std::fill(scratch.src.begin(), scratch.src.end(), 0.0f);
+            std::memset(scratch.tpl, 0, static_cast<size_t>(nFFT) * sizeof(float));
+            std::memset(scratch.src, 0, static_cast<size_t>(nFFT) * sizeof(float));
 
             const float invCh = 1.0f / static_cast<float>(channels);
             double tplMean = 0.0;
@@ -313,15 +326,15 @@ void refineLoopTransition(const float* audio, int64_t nFrames, int channels,
                 float sum = 0.0f;
                 for (int c = 0; c < channels; ++c) sum += f[c];
                 float v = sum * invCh;
-                scratch.tpl[static_cast<size_t>(i)] = v;
+                scratch.tpl[i] = v;
                 tplMean += v;
             }
             tplMean /= tplLen;
 
             double tplNormSq = 0.0;
             for (int i = 0; i < tplLen; ++i) {
-                scratch.tpl[static_cast<size_t>(i)] -= static_cast<float>(tplMean);
-                double v = scratch.tpl[static_cast<size_t>(i)];
+                scratch.tpl[i] -= static_cast<float>(tplMean);
+                double v = scratch.tpl[i];
                 tplNormSq += v * v;
             }
             double tplNorm = std::sqrt(tplNormSq);
@@ -333,23 +346,27 @@ void refineLoopTransition(const float* audio, int64_t nFrames, int channels,
                     float sum = 0.0f;
                     for (int c = 0; c < channels; ++c) sum += f[c];
                     float v = sum * invCh;
-                    scratch.src[static_cast<size_t>(i)] = v;
+                    scratch.src[i] = v;
                     scratch.srcSq[static_cast<size_t>(i) + 1] =
                         scratch.srcSq[static_cast<size_t>(i)] + static_cast<double>(v) * v;
                 }
 
-                kiss_fftr(scratch.fwd, scratch.src.data(), scratch.fSrc.data());
-                kiss_fftr(scratch.fwd, scratch.tpl.data(), scratch.fTpl.data());
+                pffft::pffft_transform_ordered(scratch.setup, scratch.src, scratch.fSrc, scratch.work, pffft::PFFFT_FORWARD);
+                pffft::pffft_transform_ordered(scratch.setup, scratch.tpl, scratch.fTpl, scratch.work, pffft::PFFFT_FORWARD);
 
-                for (int k = 0; k < nBins; ++k) {
-                    scratch.fProd[static_cast<size_t>(k)].r =
-                        scratch.fSrc[static_cast<size_t>(k)].r * scratch.fTpl[static_cast<size_t>(k)].r +
-                        scratch.fSrc[static_cast<size_t>(k)].i * scratch.fTpl[static_cast<size_t>(k)].i;
-                    scratch.fProd[static_cast<size_t>(k)].i =
-                        scratch.fSrc[static_cast<size_t>(k)].i * scratch.fTpl[static_cast<size_t>(k)].r -
-                        scratch.fSrc[static_cast<size_t>(k)].r * scratch.fTpl[static_cast<size_t>(k)].i;
+                // fSrc * conj(fTpl) in PFFFT ordered real format:
+                // [0] = DC, [1] = Nyquist, [2k, 2k+1] = Re(k), Im(k)
+                scratch.fProd[0] = scratch.fSrc[0] * scratch.fTpl[0];
+                scratch.fProd[1] = scratch.fSrc[1] * scratch.fTpl[1];
+                for (int k = 1; k < halfFFT; ++k) {
+                    float ar = scratch.fSrc[2 * k];
+                    float ai = scratch.fSrc[2 * k + 1];
+                    float br = scratch.fTpl[2 * k];
+                    float bi = scratch.fTpl[2 * k + 1];
+                    scratch.fProd[2 * k]     = ar * br + ai * bi;
+                    scratch.fProd[2 * k + 1] = ai * br - ar * bi;
                 }
-                kiss_fftri(scratch.inv, scratch.fProd.data(), scratch.cc.data());
+                pffft::pffft_transform_ordered(scratch.setup, scratch.fProd, scratch.cc, scratch.work, pffft::PFFFT_BACKWARD);
 
                 int numLags = 2 * maxLag + 1;
                 double invNFFT = 1.0 / static_cast<double>(nFFT);
@@ -360,7 +377,7 @@ void refineLoopTransition(const float* audio, int64_t nFrames, int channels,
                     double energy = std::max(
                         scratch.srcSq[static_cast<size_t>(tplLen + idx)] - scratch.srcSq[static_cast<size_t>(idx)],
                         1e-12);
-                    double corr = (static_cast<double>(scratch.cc[static_cast<size_t>(idx)]) * invNFFT)
+                    double corr = (static_cast<double>(scratch.cc[idx]) * invNFFT)
                                   / (tplNorm * std::sqrt(energy));
                     if (corr > bestCorr) {
                         bestCorr = corr;
@@ -902,23 +919,9 @@ std::vector<LoopPoint> LoopFinder::analyzePCM(const float* interleavedPcm, int64
                                               const Config& config) {
     if (!interleavedPcm || numFrames <= 0 || sampleRate <= 0 || channels <= 0) return {};
 
-    std::vector<float> mono(static_cast<size_t>(numFrames));
-    if (channels == 1) {
-        std::copy(interleavedPcm, interleavedPcm + numFrames, mono.begin());
-    } else {
-        const float invCh = 1.0f / static_cast<float>(channels);
-        for (int64_t i = 0; i < numFrames; ++i) {
-            float sum = 0.0f;
-            const float* frame = interleavedPcm + static_cast<size_t>(i) * channels;
-            for (int ch = 0; ch < channels; ++ch)
-                sum += frame[ch];
-            mono[static_cast<size_t>(i)] = sum * invCh;
-        }
-    }
-
+    std::vector<float> mono;
     int64_t trimStart = 0;
-    AudioDecoder::normalize(mono);
-    AudioDecoder::trimSilence(mono, trimStart);
+    AudioDecoder::prepareMonoFromInterleaved(interleavedPcm, numFrames, channels, mono, trimStart);
     if (mono.empty()) return {};
 
     return analyzeImpl(mono.data(),
@@ -944,25 +947,241 @@ std::vector<LoopPoint> LoopFinder::analyzeImpl(const float* monoSignal, int sign
     auto t0 = std::chrono::high_resolution_clock::now();
     auto t1 = t0;
 
-    // 1. STFT (frame-major contiguous power spectrum, OpenMP parallel)
-    STFT stft;
-    if (!stft.init(config.nFFT, config.hopSize)) {
-        return results;
+    const int nFFT = config.nFFT;
+    const int hopSize = config.hopSize;
+    if (nFFT < 32 || (nFFT % 32) != 0 || hopSize <= 0 || signalLen <= 0) return results;
+
+    const int numFreqBins = nFFT / 2 + 1;
+    const int numFrames   = signalLen / hopSize + 1;
+    if (numFrames <= 0) return results;
+
+    // Precompute A-weighting linear coefficients
+    std::vector<float> aWeightLin(static_cast<size_t>(numFreqBins), 1e-8f);
+    float maxAWeightLin = 1e-8f;
+    double sumAWeightLin = 1e-8;
+    for (int k = 1; k < numFreqBins; ++k) {
+        float freq = (k * sampleRate) / static_cast<float>(nFFT);
+        float f2 = freq * freq;
+        float numA = 12194.0f * 12194.0f * f2 * f2;
+        float denA = (f2 + 20.6f * 20.6f) *
+                     std::sqrt((f2 + 107.7f * 107.7f) * (f2 + 737.9f * 737.9f)) *
+                     (f2 + 12194.0f * 12194.0f);
+        float linA = (denA > 0.0f) ? (numA / denA) : 0.0f;
+        float dbA = (linA > 1e-20f)
+            ? std::max(-80.0f, 2.0f + 20.0f * std::log10(linA))
+            : -80.0f;
+        float w = std::pow(10.0f, dbA / 10.0f);
+        aWeightLin[static_cast<size_t>(k)] = w;
+        if (w > maxAWeightLin) maxAWeightLin = w;
+        sumAWeightLin += static_cast<double>(w);
     }
 
-    std::vector<float> powerFlat;
-    int numFreqBins = 0, numFrames = 0;
-    stft.computePowerFlat(monoSignal, signalLen, powerFlat, numFreqBins, numFrames);
-    if (numFreqBins <= 0 || numFrames <= 0) return results;
+    std::vector<float> chromaFlat(static_cast<size_t>(numFrames) * ChromaExtractor::NUM_CHROMA, 0.0f);
+    std::vector<float> framePeakDb(static_cast<size_t>(numFrames), -80.0f);
+    std::vector<double> loudnessCsum(static_cast<size_t>(numFrames) + 1, 0.0);
+    std::vector<int> beatFrames;
+    float bpm = 120.0f;
 
-    t1 = std::chrono::high_resolution_clock::now();
-    LF_PERF("STFT", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
-    t0 = t1;
+    if (!config.useHPSS) {
+        // ---- Fused single-pass streaming STFT + Chroma + Loudness + Spectral Flux ----
+        // Zero 2D powerSpec allocation (saves ~78 MB DRAM & ~420 MB memory traffic on a 4-min track).
+        auto* setup = pffft::pffft_new_setup(nFFT, pffft::PFFFT_REAL);
+        if (!setup) return results;
 
-    // 2. Optional HPSS (disabled by default for better quality and speed)
-    std::vector<float> chromaPowerFlat;
-    const float* chromaSpecPtr = powerFlat.data();
-    if (config.useHPSS) {
+        std::vector<float> hannWindow(static_cast<size_t>(nFFT));
+        constexpr float kTwoPi = 6.28318530717958647692f;
+        for (int i = 0; i < nFFT; ++i) {
+            hannWindow[static_cast<size_t>(i)] = 0.5f * (1.0f - std::cos(kTwoPi * i / nFFT));
+        }
+
+        ChromaExtractor::Filterbank chromaFb;
+        ChromaExtractor::buildFilterbank(numFreqBins, sampleRate, nFFT, chromaFb);
+
+        const int halfFFT = nFFT / 2;
+        const int fluxMaxBin = std::min(numFreqBins - 1,
+                                        std::max(2, static_cast<int>(8000.0f * nFFT / sampleRate)));
+
+        std::vector<float> rawPeakLin(static_cast<size_t>(numFrames), 0.0f);
+        std::vector<double> rawFrameEnergy(static_cast<size_t>(numFrames), 0.0);
+        std::vector<float> flux(static_cast<size_t>(numFrames), 0.0f);
+        float maxPower = 1e-10f;
+
+        auto computeSingleFramePower = [&](int frame, float* inBuf, float* outBuf,
+                                           float* workBuf, float* specOut) {
+            int start = frame * hopSize - halfFFT;
+            if (start >= 0 && start + nFFT <= signalLen) {
+                const float* sig = monoSignal + start;
+                const float* win = hannWindow.data();
+                for (int i = 0; i < nFFT; ++i) inBuf[i] = sig[i] * win[i];
+            } else {
+                std::memset(inBuf, 0, static_cast<size_t>(nFFT) * sizeof(float));
+                int iLo = std::max(0, -start);
+                int iHi = std::min(nFFT, signalLen - start);
+                const float* win = hannWindow.data();
+                for (int i = iLo; i < iHi; ++i) inBuf[i] = monoSignal[start + i] * win[i];
+            }
+
+            pffft::pffft_transform_ordered(setup, inBuf, outBuf, workBuf, pffft::PFFFT_FORWARD);
+
+            specOut[0] = outBuf[0] * outBuf[0];
+            specOut[halfFFT] = outBuf[1] * outBuf[1];
+            for (int k = 1; k < halfFFT; ++k) {
+                float re = outBuf[2 * k];
+                float im = outBuf[2 * k + 1];
+                specOut[k] = re * re + im * im;
+            }
+        };
+
+#ifdef _OPENMP
+        #pragma omp parallel
+        {
+            const int tid = omp_get_thread_num();
+            const int nThreads = omp_get_num_threads();
+            const int tStart = static_cast<int>((static_cast<int64_t>(tid) * numFrames) / nThreads);
+            const int tEnd   = static_cast<int>((static_cast<int64_t>(tid + 1) * numFrames) / nThreads);
+
+            float* inBuf   = static_cast<float*>(pffft::pffft_aligned_malloc(static_cast<size_t>(nFFT) * sizeof(float)));
+            float* outBuf  = static_cast<float*>(pffft::pffft_aligned_malloc(static_cast<size_t>(nFFT) * sizeof(float)));
+            float* workBuf = static_cast<float*>(pffft::pffft_aligned_malloc(static_cast<size_t>(nFFT) * sizeof(float)));
+            std::vector<float> specA(static_cast<size_t>(numFreqBins));
+            std::vector<float> specB(static_cast<size_t>(numFreqBins));
+            float* curSpec  = specA.data();
+            float* prevSpec = specB.data();
+
+            float localMaxPower = 1e-10f;
+
+            if (tStart < tEnd) {
+                if (tStart > 0) {
+                    computeSingleFramePower(tStart - 1, inBuf, outBuf, workBuf, prevSpec);
+                }
+
+                for (int t = tStart; t < tEnd; ++t) {
+                    computeSingleFramePower(t, inBuf, outBuf, workBuf, curSpec);
+
+                    // Chroma directly from L1-resident curSpec
+                    ChromaExtractor::extractFrame(
+                        chromaFb, curSpec, chromaFlat.data() + static_cast<size_t>(t) * ChromaExtractor::NUM_CHROMA);
+
+                    // Loudness (A-weighted peak + linear energy) & maxPower
+                    float peakLin = 0.0f;
+                    double energySum = 0.0;
+                    for (int k = 0; k < numFreqBins; ++k) {
+                        float p = curSpec[k];
+                        if (p > localMaxPower) localMaxPower = p;
+                        float wp = p * aWeightLin[static_cast<size_t>(k)];
+                        if (wp > peakLin) peakLin = wp;
+                        energySum += static_cast<double>(wp);
+                    }
+                    rawPeakLin[static_cast<size_t>(t)] = peakLin;
+                    rawFrameEnergy[static_cast<size_t>(t)] = energySum;
+
+                    // Spectral flux directly from L1-resident curSpec & prevSpec
+                    if (t > 0) {
+                        float fSum = 0.0f;
+                        for (int k = 1; k <= fluxMaxBin; ++k) {
+                            float c = curSpec[k];
+                            float p = prevSpec[k];
+                            if (c > p) {
+                                fSum += std::log((1.0f + c) / (1.0f + p));
+                            }
+                        }
+                        flux[static_cast<size_t>(t)] = fSum;
+                    }
+
+                    std::swap(curSpec, prevSpec);
+                }
+            }
+
+            pffft::pffft_aligned_free(inBuf);
+            pffft::pffft_aligned_free(outBuf);
+            pffft::pffft_aligned_free(workBuf);
+
+            #pragma omp critical
+            {
+                if (localMaxPower > maxPower) maxPower = localMaxPower;
+            }
+        }
+#else
+        float* inBuf   = static_cast<float*>(pffft::pffft_aligned_malloc(static_cast<size_t>(nFFT) * sizeof(float)));
+        float* outBuf  = static_cast<float*>(pffft::pffft_aligned_malloc(static_cast<size_t>(nFFT) * sizeof(float)));
+        float* workBuf = static_cast<float*>(pffft::pffft_aligned_malloc(static_cast<size_t>(nFFT) * sizeof(float)));
+        std::vector<float> specA(static_cast<size_t>(numFreqBins));
+        std::vector<float> specB(static_cast<size_t>(numFreqBins));
+        float* curSpec  = specA.data();
+        float* prevSpec = specB.data();
+
+        for (int t = 0; t < numFrames; ++t) {
+            computeSingleFramePower(t, inBuf, outBuf, workBuf, curSpec);
+            ChromaExtractor::extractFrame(
+                chromaFb, curSpec, chromaFlat.data() + static_cast<size_t>(t) * ChromaExtractor::NUM_CHROMA);
+
+            float peakLin = 0.0f;
+            double energySum = 0.0;
+            for (int k = 0; k < numFreqBins; ++k) {
+                float p = curSpec[k];
+                if (p > maxPower) maxPower = p;
+                float wp = p * aWeightLin[static_cast<size_t>(k)];
+                if (wp > peakLin) peakLin = wp;
+                energySum += static_cast<double>(wp);
+            }
+            rawPeakLin[static_cast<size_t>(t)] = peakLin;
+            rawFrameEnergy[static_cast<size_t>(t)] = energySum;
+
+            if (t > 0) {
+                float fSum = 0.0f;
+                for (int k = 1; k <= fluxMaxBin; ++k) {
+                    float c = curSpec[k];
+                    float p = prevSpec[k];
+                    if (c > p) {
+                        fSum += std::log((1.0f + c) / (1.0f + p));
+                    }
+                }
+                flux[static_cast<size_t>(t)] = fSum;
+            }
+            std::swap(curSpec, prevSpec);
+        }
+
+        pffft::pffft_aligned_free(inBuf);
+        pffft::pffft_aligned_free(outBuf);
+        pffft::pffft_aligned_free(workBuf);
+#endif
+
+        pffft::pffft_destroy_setup(setup);
+
+        // Apply -80 dB floor in 1D O(numFrames) and build loudness prefix sum
+        const float floorPower = std::max(maxPower * 1e-8f, 1e-10f);
+        const float floorPeakLin = floorPower * maxAWeightLin;
+        const double floorEnergy = static_cast<double>(floorPower) * sumAWeightLin;
+
+        for (int t = 0; t < numFrames; ++t) {
+            float peakLin = std::max(rawPeakLin[static_cast<size_t>(t)], floorPeakLin);
+            framePeakDb[static_cast<size_t>(t)] = 10.0f * std::log10(std::max(peakLin, 1e-20f));
+            double e = std::max(rawFrameEnergy[static_cast<size_t>(t)], floorEnergy);
+            loudnessCsum[static_cast<size_t>(t) + 1] = loudnessCsum[static_cast<size_t>(t)] + e;
+        }
+
+        t1 = std::chrono::high_resolution_clock::now();
+        LF_PERF("Fused(STFT+Chroma+Loud+Flux)", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+        t0 = t1;
+
+        BeatDetector beatDet;
+        if (beatDet.init(hopSize, sampleRate)) {
+            beatDet.detectFromFlux(flux, sampleRate, beatFrames, bpm);
+        }
+
+        t1 = std::chrono::high_resolution_clock::now();
+        LF_PERF("BeatDP", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+        t0 = t1;
+    } else {
+        // ---- Optional HPSS path (requires full 2D powerSpec for 2D median filtering) ----
+        STFT stft;
+        if (!stft.init(nFFT, hopSize)) return results;
+
+        std::vector<float> powerFlat;
+        int actualBins = 0, actualFrames = 0;
+        stft.computePowerFlat(monoSignal, signalLen, powerFlat, actualBins, actualFrames);
+        if (actualBins <= 0 || actualFrames <= 0) return results;
+
         std::vector<std::vector<float>> power2D(numFreqBins, std::vector<float>(numFrames));
         for (int t = 0; t < numFrames; ++t) {
             const float* src = powerFlat.data() + static_cast<size_t>(t) * numFreqBins;
@@ -972,58 +1191,25 @@ std::vector<LoopPoint> LoopFinder::analyzeImpl(const float* monoSignal, int sign
         std::vector<std::vector<float>> harmonic2D;
         HPSS hpss;
         hpss.harmonicOnly(power2D, harmonic2D);
-        chromaPowerFlat.resize(static_cast<size_t>(numFrames) * numFreqBins);
+
+        std::vector<float> chromaPowerFlat(static_cast<size_t>(numFrames) * numFreqBins);
         for (int t = 0; t < numFrames; ++t) {
             float* dst = chromaPowerFlat.data() + static_cast<size_t>(t) * numFreqBins;
             for (int k = 0; k < numFreqBins; ++k)
                 dst[k] = harmonic2D[k][t];
         }
-        chromaSpecPtr = chromaPowerFlat.data();
-    }
-    t1 = std::chrono::high_resolution_clock::now();
-    LF_PERF(config.useHPSS ? "HPSS" : "HPSS skipped",
-            std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
-    t0 = t1;
 
-    // 3. Chroma (frame-major contiguous [frame * 12 + c])
-    ChromaExtractor chromaExtractor;
-    std::vector<float> chromaFlat;
-    chromaExtractor.extractFlat(chromaSpecPtr, numFreqBins, numFrames,
-                                sampleRate, config.nFFT, chromaFlat);
-    chromaPowerFlat.clear();
-    chromaPowerFlat.shrink_to_fit();
-
-    t1 = std::chrono::high_resolution_clock::now();
-    LF_PERF("Chroma", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
-    t0 = t1;
-
-    // 4. True A-weighted loudness: 1D framePeakDb + 1D loudnessCsum (no 2D powerDB matrix)
-    std::vector<float> framePeakDb(static_cast<size_t>(numFrames), -80.0f);
-    std::vector<double> loudnessCsum(static_cast<size_t>(numFrames) + 1, 0.0);
-    {
-        std::vector<float> aWeightDb(static_cast<size_t>(numFreqBins), -80.0f);
-        std::vector<float> aWeightLin(static_cast<size_t>(numFreqBins), 1e-8f);
-        for (int k = 1; k < numFreqBins; ++k) {
-            float freq = (k * sampleRate) / static_cast<float>(config.nFFT);
-            float f2 = freq * freq;
-            float numA = 12194.0f * 12194.0f * f2 * f2;
-            float denA = (f2 + 20.6f * 20.6f) *
-                         std::sqrt((f2 + 107.7f * 107.7f) * (f2 + 737.9f * 737.9f)) *
-                         (f2 + 12194.0f * 12194.0f);
-            float linA = (denA > 0.0f) ? (numA / denA) : 0.0f;
-            float dbA = (linA > 1e-20f)
-                ? std::max(-80.0f, 2.0f + 20.0f * std::log10(linA))
-                : -80.0f;
-            aWeightDb[static_cast<size_t>(k)]  = dbA;
-            aWeightLin[static_cast<size_t>(k)] = std::pow(10.0f, dbA / 10.0f);
-        }
+        ChromaExtractor chromaExtractor;
+        chromaExtractor.extractFlat(chromaPowerFlat.data(), numFreqBins, numFrames,
+                                    sampleRate, nFFT, chromaFlat);
+        chromaPowerFlat.clear();
+        chromaPowerFlat.shrink_to_fit();
 
         float maxPower = 1e-10f;
         for (float v : powerFlat) {
             if (v > maxPower) maxPower = v;
         }
         const float floorPower = std::max(maxPower * 1e-8f, 1e-10f);
-
         std::vector<double> frameEnergy(static_cast<size_t>(numFrames), 0.0);
 
 #ifdef _OPENMP
@@ -1043,35 +1229,22 @@ std::vector<LoopPoint> LoopFinder::analyzeImpl(const float* monoSignal, int sign
                 10.0f * std::log10(std::max(peakLin, 1e-20f));
             frameEnergy[static_cast<size_t>(t)] = energySum;
         }
-
         for (int t = 0; t < numFrames; ++t) {
             loudnessCsum[static_cast<size_t>(t) + 1] =
                 loudnessCsum[static_cast<size_t>(t)] + frameEnergy[static_cast<size_t>(t)];
         }
+
+        BeatDetector beatDet;
+        if (beatDet.init(hopSize, sampleRate)) {
+            beatDet.detectFromPowerSpec(powerFlat.data(), numFreqBins, numFrames,
+                                        sampleRate, nFFT, beatFrames, bpm);
+        }
     }
-
-    t1 = std::chrono::high_resolution_clock::now();
-    LF_PERF("Loudness", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
-    t0 = t1;
-
-    // 5. Beat & onset detection directly from powerSpec (zero extra FFT, no aubio)
-    BeatDetector beatDet;
-    std::vector<int> beatFrames;
-    float bpm = 120.0f;
-    if (beatDet.init(config.hopSize, sampleRate)) {
-        beatDet.detectFromPowerSpec(powerFlat.data(), numFreqBins, numFrames,
-                                    sampleRate, config.nFFT, beatFrames, bpm);
-    }
-
-    // Free powerFlat now that Chroma, Loudness, and Beat/Onset detection are done
-    powerFlat.clear();
-    powerFlat.shrink_to_fit();
 
     if (config.candidateFrameStep > 0) {
         for (int i = 0; i < numFrames; i += config.candidateFrameStep)
             beatFrames.push_back(i);
     } else if (beatFrames.size() < 16) {
-        // Fallback for ambient / beatless tracks
         int step = std::max(1, numFrames / 300);
         for (int i = 0; i < numFrames; i += step)
             beatFrames.push_back(i);
@@ -1079,10 +1252,6 @@ std::vector<LoopPoint> LoopFinder::analyzeImpl(const float* monoSignal, int sign
 
     std::sort(beatFrames.begin(), beatFrames.end());
     beatFrames.erase(std::unique(beatFrames.begin(), beatFrames.end()), beatFrames.end());
-
-    t1 = std::chrono::high_resolution_clock::now();
-    LF_PERF("BeatDetect", std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
-    t0 = t1;
 
     // 6. Loop duration constraints
     int minLoopFrames = static_cast<int>(config.minDurationMultiplier * numFrames);

@@ -12,6 +12,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -24,6 +25,14 @@
 #define DR_MP3_IMPLEMENTATION
 #include "dr_mp3.h"
 #include "stb_vorbis.c"
+
+#ifdef LOOPFINDER_DEBUG
+#define LF_DECODER_PERF(step, start, end) \
+    std::fprintf(stderr, "[audio_decoder] %s: %lld ms\n", step, \
+                 static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>((end) - (start)).count()))
+#else
+#define LF_DECODER_PERF(step, start, end) ((void)0)
+#endif
 
 namespace loopfinder {
 
@@ -100,34 +109,165 @@ bool AudioDecoder::decode(const char* filepath, PCMData& out) {
     }
 }
 
+void AudioDecoder::prepareMonoFromInterleaved(const float* interleaved, int64_t numFrames,
+                                              int channels, std::vector<float>& outMono,
+                                              int64_t& outTrimStart) {
+    outMono.clear();
+    outTrimStart = 0;
+    if (!interleaved || numFrames <= 0 || channels <= 0) return;
+
+    constexpr int64_t kHopLen = 512;
+    constexpr float   kTopDb  = 40.0f;
+    const int64_t numBlocks = (numFrames + kHopLen - 1) / kHopLen;
+
+    std::vector<float> mono(static_cast<size_t>(numFrames));
+    std::vector<double> blockSumSq(static_cast<size_t>(numBlocks), 0.0);
+    float maxAbs = 0.0f;
+
+    const float invCh = 1.0f / static_cast<float>(channels);
+
+    // Pass 1: Fused downmix + peak abs + 512-sample block energy (single read of interleaved)
+#ifdef _OPENMP
+    #pragma omp parallel
+    {
+        float localMax = 0.0f;
+        #pragma omp for schedule(static)
+        for (int64_t b = 0; b < numBlocks; ++b) {
+            int64_t lo = b * kHopLen;
+            int64_t hi = std::min(numFrames, lo + kHopLen);
+            double sumSq = 0.0;
+            if (channels == 1) {
+                for (int64_t i = lo; i < hi; ++i) {
+                    float v = interleaved[i];
+                    mono[static_cast<size_t>(i)] = v;
+                    float a = std::abs(v);
+                    if (a > localMax) localMax = a;
+                    sumSq += static_cast<double>(v) * v;
+                }
+            } else if (channels == 2) {
+                for (int64_t i = lo; i < hi; ++i) {
+                    const float* f = interleaved + i * 2;
+                    float v = (f[0] + f[1]) * 0.5f;
+                    mono[static_cast<size_t>(i)] = v;
+                    float a = std::abs(v);
+                    if (a > localMax) localMax = a;
+                    sumSq += static_cast<double>(v) * v;
+                }
+            } else {
+                for (int64_t i = lo; i < hi; ++i) {
+                    const float* f = interleaved + i * channels;
+                    float s = 0.0f;
+                    for (int ch = 0; ch < channels; ++ch) s += f[ch];
+                    float v = s * invCh;
+                    mono[static_cast<size_t>(i)] = v;
+                    float a = std::abs(v);
+                    if (a > localMax) localMax = a;
+                    sumSq += static_cast<double>(v) * v;
+                }
+            }
+            blockSumSq[static_cast<size_t>(b)] = sumSq;
+        }
+        #pragma omp critical
+        {
+            if (localMax > maxAbs) maxAbs = localMax;
+        }
+    }
+#else
+    for (int64_t b = 0; b < numBlocks; ++b) {
+        int64_t lo = b * kHopLen;
+        int64_t hi = std::min(numFrames, lo + kHopLen);
+        double sumSq = 0.0;
+        for (int64_t i = lo; i < hi; ++i) {
+            float v = 0.0f;
+            if (channels == 1) {
+                v = interleaved[i];
+            } else {
+                const float* f = interleaved + i * channels;
+                for (int ch = 0; ch < channels; ++ch) v += f[ch];
+                v *= invCh;
+            }
+            mono[static_cast<size_t>(i)] = v;
+            float a = std::abs(v);
+            if (a > maxAbs) maxAbs = a;
+            sumSq += static_cast<double>(v) * v;
+        }
+        blockSumSq[static_cast<size_t>(b)] = sumSq;
+    }
+#endif
+
+    // O(numFrames / 512) silence trim via 4-block sliding sum (exact match to frameLen=2048, hop=512)
+    const int64_t numWinFrames = numFrames / kHopLen + 1;
+    std::vector<double> winSumSq(static_cast<size_t>(numWinFrames), 0.0);
+    double maxWinSumSq = 0.0;
+    for (int64_t f = 0; f < numWinFrames; ++f) {
+        double s = 0.0;
+        for (int64_t d = -2; d <= 1; ++d) {
+            int64_t b = f + d;
+            if (b >= 0 && b < numBlocks) s += blockSumSq[static_cast<size_t>(b)];
+        }
+        winSumSq[static_cast<size_t>(f)] = s;
+        if (s > maxWinSumSq) maxWinSumSq = s;
+    }
+
+    int64_t cutStart = 0;
+    int64_t cutEnd   = numFrames;
+    if (maxWinSumSq > 1e-20) {
+        double threshSq = maxWinSumSq * std::pow(10.0, -static_cast<double>(kTopDb) / 10.0);
+        int64_t startFrame = 0;
+        while (startFrame < numWinFrames && winSumSq[static_cast<size_t>(startFrame)] <= threshSq)
+            ++startFrame;
+        int64_t endFrame = numWinFrames - 1;
+        while (endFrame >= 0 && winSumSq[static_cast<size_t>(endFrame)] <= threshSq)
+            --endFrame;
+        if (startFrame < endFrame) {
+            cutStart = startFrame * kHopLen;
+            cutEnd   = std::min((endFrame + 1) * kHopLen, numFrames);
+        }
+    }
+
+    outTrimStart = cutStart;
+    const int64_t trimmedLen = cutEnd - cutStart;
+    const float invMax = (maxAbs > 1e-8f) ? (1.0f / maxAbs) : 1.0f;
+
+    // Pass 2: Normalize + trim in one pass
+    if (cutStart == 0 && cutEnd == numFrames) {
+        if (maxAbs > 1e-8f) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (int64_t i = 0; i < numFrames; ++i)
+                mono[static_cast<size_t>(i)] *= invMax;
+        }
+        outMono = std::move(mono);
+    } else {
+        outMono.resize(static_cast<size_t>(trimmedLen));
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int64_t i = 0; i < trimmedLen; ++i)
+            outMono[static_cast<size_t>(i)] = mono[static_cast<size_t>(cutStart + i)] * invMax;
+    }
+}
+
 void AudioDecoder::finalizeFromInterleaved(std::vector<float>&& interleaved,
                                            int sampleRate, int channels,
                                            int64_t numFrames, PCMData& out) {
+#ifdef LOOPFINDER_DEBUG
+    auto phaseStart = std::chrono::steady_clock::now();
+#endif
     out.sampleRate   = sampleRate;
     out.numChannels  = channels;
     out.totalSamples = numFrames;
     out.trimStart    = 0;
 
     interleaved.resize(static_cast<size_t>(numFrames) * static_cast<size_t>(channels));
-
-    out.samples.resize(static_cast<size_t>(numFrames));
-    if (channels == 1) {
-        std::copy(interleaved.begin(), interleaved.end(), out.samples.begin());
-    } else {
-        const float invCh = 1.0f / static_cast<float>(channels);
-        for (int64_t i = 0; i < numFrames; ++i) {
-            float sum = 0.0f;
-            const float* frame = &interleaved[static_cast<size_t>(i) * channels];
-            for (int ch = 0; ch < channels; ++ch)
-                sum += frame[ch];
-            out.samples[static_cast<size_t>(i)] = sum * invCh;
-        }
-    }
-
+    prepareMonoFromInterleaved(interleaved.data(), numFrames, channels, out.samples, out.trimStart);
     out.playbackSamples = std::move(interleaved);
 
-    normalize(out.samples);
-    trimSilence(out.samples, out.trimStart);
+#ifdef LOOPFINDER_DEBUG
+    auto phaseEnd = std::chrono::steady_clock::now();
+    LF_DECODER_PERF("fusedPreprocess", phaseStart, phaseEnd);
+#endif
 }
 
 bool AudioDecoder::decodeWAV(const char* path, PCMData& out) {
@@ -175,8 +315,15 @@ bool AudioDecoder::decodeFLAC(const char* path, PCMData& out) {
     }
 
     std::vector<float> interleaved(static_cast<size_t>(totalFrames) * channels);
+#ifdef LOOPFINDER_DEBUG
+    auto readStart = std::chrono::steady_clock::now();
+#endif
     drflac_uint64 framesRead = drflac_read_pcm_frames_f32(flac, totalFrames, interleaved.data());
     drflac_close(flac);
+#ifdef LOOPFINDER_DEBUG
+    auto readEnd = std::chrono::steady_clock::now();
+    LF_DECODER_PERF("flacRead", readStart, readEnd);
+#endif
     if (framesRead == 0) return false;
 
     finalizeFromInterleaved(std::move(interleaved), sampleRate, channels,
@@ -238,11 +385,27 @@ bool AudioDecoder::decodeOGG(const char* path, PCMData& out) {
 
 void AudioDecoder::normalize(std::vector<float>& samples) {
     float maxAbs = 0.0f;
+#ifdef _OPENMP
+    #pragma omp parallel
+    {
+        float localMaxAbs = 0.0f;
+        #pragma omp for schedule(static)
+        for (int64_t i = 0; i < static_cast<int64_t>(samples.size()); ++i)
+            localMaxAbs = std::max(localMaxAbs, std::abs(samples[static_cast<size_t>(i)]));
+        #pragma omp critical
+        maxAbs = std::max(maxAbs, localMaxAbs);
+    }
+#else
     for (float s : samples)
         maxAbs = std::max(maxAbs, std::abs(s));
+#endif
     if (maxAbs > 1e-8f) {
         float invMax = 1.0f / maxAbs;
-        for (float& s : samples) s *= invMax;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(samples.size()); ++i)
+            samples[static_cast<size_t>(i)] *= invMax;
     }
 }
 
@@ -259,6 +422,28 @@ void AudioDecoder::trimSilence(std::vector<float>& samples, int64_t& trimStart) 
     std::vector<float> rmsPerFrame(static_cast<size_t>(numFrames), 0.0f);
     float refRms = 0.0f;
 
+#ifdef _OPENMP
+    #pragma omp parallel
+    {
+        float localRefRms = 0.0f;
+        #pragma omp for schedule(static)
+        for (int64_t f = 0; f < numFrames; ++f) {
+            float sumSq = 0.0f;
+            int64_t start = f * hopLen - frameLen / 2;
+            int64_t lo = std::max<int64_t>(0, start);
+            int64_t hi = std::min<int64_t>(samplesSize, start + frameLen);
+            for (int64_t idx = lo; idx < hi; ++idx) {
+                float v = samples[static_cast<size_t>(idx)];
+                sumSq += v * v;
+            }
+            float rms = std::sqrt(sumSq / frameLen);
+            rmsPerFrame[static_cast<size_t>(f)] = rms;
+            localRefRms = std::max(localRefRms, rms);
+        }
+        #pragma omp critical
+        refRms = std::max(refRms, localRefRms);
+    }
+#else
     for (int64_t f = 0; f < numFrames; ++f) {
         float sumSq = 0.0f;
         int64_t start = f * hopLen - frameLen / 2;
@@ -272,6 +457,7 @@ void AudioDecoder::trimSilence(std::vector<float>& samples, int64_t& trimStart) 
         rmsPerFrame[static_cast<size_t>(f)] = rms;
         refRms = std::max(refRms, rms);
     }
+#endif
 
     if (refRms <= 1e-10f) return;
 

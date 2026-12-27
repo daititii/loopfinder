@@ -11,6 +11,12 @@ public:
 
     bool decode(const char* filepath, PCMData& out);
 
+    // Fused downmix + peak detection + block-RMS silence trim + normalization.
+    // Shared by file decoding and in-memory PCM entry (zero copy of interleaved input).
+    static void prepareMonoFromInterleaved(const float* interleaved, int64_t numFrames,
+                                           int channels, std::vector<float>& outMono,
+                                           int64_t& outTrimStart);
+
     static void normalize(std::vector<float>& samples);
     static void trimSilence(std::vector<float>& samples, int64_t& trimStart);
 

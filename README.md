@@ -12,7 +12,7 @@ loopfinder/
 ├── include/loopfinder/             # 公共头文件
 │   ├── common.h                    # 数据结构 (PCMData, LoopPoint, STFTResult)
 │   ├── audio_decoder.h             # 音频解码接口 (dr_libs / stb_vorbis，保留原始多声道 PCM)
-│   ├── stft.h                      # 帧主序连续内存 STFT (KissFFT + OpenMP)
+│   ├── stft.h                      # SIMD STFT (PFFFT SSE/NEON + OpenMP)
 │   ├── hpss.h                      # 可选谐波/打击乐分离 (默认关闭)
 │   ├── chroma.h                    # 稀疏 Chroma 色度特征提取 (OpenMP)
 │   ├── beat_detector.h             # 自研零依赖节拍与 BPM 跟踪器 (Ellis DP + 自相关)
@@ -24,10 +24,10 @@ loopfinder/
 │   └── jni_main.cpp                # Android JNI 入口点
 ├── test/
 │   └── test_main.cpp               # 桌面端测试 CLI
-└── third_party/                    # 第三方库源码 (全部为 MIT / BSD / Public Domain 宽松协议)
+└── third_party/                    # 第三方库源码 (全部为 MIT / BSD / FFTPACK / Public Domain 宽松协议)
     ├── dr_wav.h, dr_flac.h, dr_mp3.h
     ├── stb_vorbis.c, stb_vorbis_impl.c
-    └── kiss_fft.h/c, kiss_fftr.h/c, _kiss_fft_guts.h
+    └── pffft.h, pffft.c
 ```
 
 ## 第三方库依赖
@@ -36,7 +36,7 @@ loopfinder/
 |---|---|---|---|
 | **dr_libs** | `dr_wav.h`, `dr_flac.h`, `dr_mp3.h` | Public Domain / MIT-0 | https://github.com/mackron/dr_libs |
 | **stb** | `stb_vorbis.c` | Public Domain / MIT | https://github.com/nothings/stb |
-| **KissFFT** | `kiss_fft.h/c`, `kiss_fftr.h/c`, `_kiss_fft_guts.h` | BSD-3-Clause | https://github.com/mborgerding/kissfft |
+| **PFFFT** | `pffft.h`, `pffft.c` | FFTPACK (BSD-like) | https://github.com/surge-synthesizer/pffft |
 
 ## 构建
 
@@ -116,12 +116,11 @@ class NativeAudio {
 ```
 音频文件 (支持 Windows UTF-8 路径)
     ↓ dr_libs / stb_vorbis 解码
-原始多声道 PCM (保留用于最终衔接细化) + 单声道归一化/静音裁剪 (top_db=40)
-    ↓ 帧主序连续内存 STFT (KissFFT + OpenMP, n_fft=2048, hop=512)
-功率谱 (|S|²)
-    ├─→ 稀疏 Chroma filterbank (OpenMP, L∞ 归一化)
-    ├─→ 真正的 A 加权响度特征 (1D 帧峰值 dB + 1D 能量前缀和，无 2D powerDB 内存开销)
-    └─→ 复用功率谱进行自相关 BPM + Ellis DP 节拍跟踪 ∪ 瞬态峰值 ∪ 稀疏网格 (默认 step=4)
+原始多声道 PCM (保留用于最终衔接细化) + 融合预处理 (单遍 downmix/峰值/块能量静音裁剪 + 归一化)
+    ↓ 单遍流式融合 (PFFFT SSE/NEON + OpenMP, n_fft=2048, hop=512，零 2D 频谱矩阵分配，每线程 8KB L1 Cache 常驻)
+    ├─→ 稀疏 Chroma filterbank (L∞ 归一化)
+    ├─→ 真正的 A 加权响度特征 (1D 帧峰值 dB + 1D 能量前缀和)
+    └─→ 8 kHz 对数频谱通量 → 自相关 BPM + Ellis DP 节拍跟踪 ∪ 瞬态峰值 ∪ 稀疏网格 (默认 step=4)
     ↓
 候选对枚举 (动态 Chroma 距离阈值 0.0875 + A 加权响度差 <= 3.5 dB，无结果时自动放宽兜底)
     ↓

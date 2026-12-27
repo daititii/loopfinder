@@ -1,6 +1,6 @@
 #include "loopfinder/stft.h"
 
-#include "kiss_fftr.h"
+#include "pffft.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,7 +15,7 @@ namespace loopfinder {
 
 STFT::~STFT() {
     if (fftCfg_) {
-        kiss_fftr_free(static_cast<kiss_fftr_cfg>(fftCfg_));
+        pffft::pffft_destroy_setup(static_cast<pffft::PFFFT_Setup*>(fftCfg_));
         fftCfg_ = nullptr;
     }
     if (hannWindow_) {
@@ -26,7 +26,7 @@ STFT::~STFT() {
 
 bool STFT::init(int nfft, int hop) {
     if (fftCfg_) {
-        kiss_fftr_free(static_cast<kiss_fftr_cfg>(fftCfg_));
+        pffft::pffft_destroy_setup(static_cast<pffft::PFFFT_Setup*>(fftCfg_));
         fftCfg_ = nullptr;
     }
     if (hannWindow_) {
@@ -34,10 +34,12 @@ bool STFT::init(int nfft, int hop) {
         hannWindow_ = nullptr;
     }
 
+    if (nfft < 32 || (nfft % 32) != 0 || hop <= 0) return false;
+
     nFFT    = nfft;
     hopSize = hop;
 
-    fftCfg_ = kiss_fftr_alloc(nFFT, 0, nullptr, nullptr);
+    fftCfg_ = pffft::pffft_new_setup(nFFT, pffft::PFFFT_REAL);
     if (!fftCfg_) return false;
 
     hannWindow_ = new float[nFFT];
@@ -61,68 +63,87 @@ void STFT::computePowerFlat(const float* signal, int signalLen,
 
     numFreqBins = nBins;
     numFrames   = nFrames;
-    if (nFrames <= 0 || !signal || !hannWindow_) {
+    if (nFrames <= 0 || !signal || !hannWindow_ || !fftCfg_) {
         powerSpec.clear();
         return;
     }
 
-    powerSpec.assign(static_cast<size_t>(nFrames) * static_cast<size_t>(nBins), 0.0f);
+    powerSpec.resize(static_cast<size_t>(nFrames) * static_cast<size_t>(nBins));
     const int halfFFT = nFFT / 2;
+    auto* setup = static_cast<pffft::PFFFT_Setup*>(fftCfg_);
 
 #ifdef _OPENMP
     #pragma omp parallel
     {
-        kiss_fftr_cfg cfg = kiss_fftr_alloc(nFFT, 0, nullptr, nullptr);
-        std::vector<kiss_fft_scalar> in(static_cast<size_t>(nFFT));
-        std::vector<kiss_fft_cpx>    out(static_cast<size_t>(nBins));
+        float* in   = static_cast<float*>(pffft::pffft_aligned_malloc(static_cast<size_t>(nFFT) * sizeof(float)));
+        float* out  = static_cast<float*>(pffft::pffft_aligned_malloc(static_cast<size_t>(nFFT) * sizeof(float)));
+        float* work = static_cast<float*>(pffft::pffft_aligned_malloc(static_cast<size_t>(nFFT) * sizeof(float)));
 
         #pragma omp for schedule(static)
         for (int frame = 0; frame < nFrames; ++frame) {
             int start = frame * hopSize - halfFFT;
-            std::fill(in.begin(), in.end(), 0.0f);
-
-            int iLo = std::max(0, -start);
-            int iHi = std::min(nFFT, signalLen - start);
-            for (int i = iLo; i < iHi; ++i) {
-                in[static_cast<size_t>(i)] = signal[start + i] * hannWindow_[i];
+            if (start >= 0 && start + nFFT <= signalLen) {
+                const float* sig = signal + start;
+                for (int i = 0; i < nFFT; ++i)
+                    in[i] = sig[i] * hannWindow_[i];
+            } else {
+                std::memset(in, 0, static_cast<size_t>(nFFT) * sizeof(float));
+                int iLo = std::max(0, -start);
+                int iHi = std::min(nFFT, signalLen - start);
+                for (int i = iLo; i < iHi; ++i)
+                    in[i] = signal[start + i] * hannWindow_[i];
             }
 
-            kiss_fftr(cfg, in.data(), out.data());
+            pffft::pffft_transform_ordered(setup, in, out, work, pffft::PFFFT_FORWARD);
 
             float* dst = powerSpec.data() + static_cast<size_t>(frame) * nBins;
-            for (int k = 0; k < nBins; ++k) {
-                float re = out[static_cast<size_t>(k)].r;
-                float im = out[static_cast<size_t>(k)].i;
+            dst[0] = out[0] * out[0];
+            dst[halfFFT] = out[1] * out[1];
+            for (int k = 1; k < halfFFT; ++k) {
+                float re = out[2 * k];
+                float im = out[2 * k + 1];
                 dst[k] = re * re + im * im;
             }
         }
 
-        if (cfg) kiss_fftr_free(cfg);
+        pffft::pffft_aligned_free(in);
+        pffft::pffft_aligned_free(out);
+        pffft::pffft_aligned_free(work);
     }
 #else
-    std::vector<kiss_fft_scalar> in(static_cast<size_t>(nFFT));
-    std::vector<kiss_fft_cpx>    out(static_cast<size_t>(nBins));
-    kiss_fftr_cfg cfg = static_cast<kiss_fftr_cfg>(fftCfg_);
+    float* in   = static_cast<float*>(pffft::pffft_aligned_malloc(static_cast<size_t>(nFFT) * sizeof(float)));
+    float* out  = static_cast<float*>(pffft::pffft_aligned_malloc(static_cast<size_t>(nFFT) * sizeof(float)));
+    float* work = static_cast<float*>(pffft::pffft_aligned_malloc(static_cast<size_t>(nFFT) * sizeof(float)));
 
     for (int frame = 0; frame < nFrames; ++frame) {
         int start = frame * hopSize - halfFFT;
-        std::fill(in.begin(), in.end(), 0.0f);
-
-        int iLo = std::max(0, -start);
-        int iHi = std::min(nFFT, signalLen - start);
-        for (int i = iLo; i < iHi; ++i) {
-            in[static_cast<size_t>(i)] = signal[start + i] * hannWindow_[i];
+        if (start >= 0 && start + nFFT <= signalLen) {
+            const float* sig = signal + start;
+            for (int i = 0; i < nFFT; ++i)
+                in[i] = sig[i] * hannWindow_[i];
+        } else {
+            std::memset(in, 0, static_cast<size_t>(nFFT) * sizeof(float));
+            int iLo = std::max(0, -start);
+            int iHi = std::min(nFFT, signalLen - start);
+            for (int i = iLo; i < iHi; ++i)
+                in[i] = signal[start + i] * hannWindow_[i];
         }
 
-        kiss_fftr(cfg, in.data(), out.data());
+        pffft::pffft_transform_ordered(setup, in, out, work, pffft::PFFFT_FORWARD);
 
         float* dst = powerSpec.data() + static_cast<size_t>(frame) * nBins;
-        for (int k = 0; k < nBins; ++k) {
-            float re = out[static_cast<size_t>(k)].r;
-            float im = out[static_cast<size_t>(k)].i;
+        dst[0] = out[0] * out[0];
+        dst[halfFFT] = out[1] * out[1];
+        for (int k = 1; k < halfFFT; ++k) {
+            float re = out[2 * k];
+            float im = out[2 * k + 1];
             dst[k] = re * re + im * im;
         }
     }
+
+    pffft::pffft_aligned_free(in);
+    pffft::pffft_aligned_free(out);
+    pffft::pffft_aligned_free(work);
 #endif
 }
 
