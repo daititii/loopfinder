@@ -5,6 +5,10 @@
 #include <cmath>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace loopfinder {
 
 bool BeatDetector::init(int hopSize, int sampleRate) {
@@ -25,24 +29,25 @@ bool BeatDetector::detectFromPowerSpec(const float* powerSpec, int numFreqBins, 
     }
 
     // 1. Log-compressed spectral flux onset envelope (up to ~8000 Hz, matching librosa)
+    //    log1p(cur) - log1p(prev) = log((1 + cur) / (1 + prev)), only evaluated when cur > prev.
     int maxBin = std::min(numFreqBins - 1,
                           std::max(2, static_cast<int>(8000.0f * nFFT / sampleRate)));
 
     std::vector<float> flux(static_cast<size_t>(numFrames), 0.0f);
-    std::vector<float> prevLog(static_cast<size_t>(maxBin + 1), 0.0f);
 
-    for (int k = 1; k <= maxBin; ++k) {
-        prevLog[static_cast<size_t>(k)] = std::log1p(powerSpec[k]);
-    }
-
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int t = 1; t < numFrames; ++t) {
-        const float* cur = powerSpec + static_cast<size_t>(t) * numFreqBins;
+        const float* prev = powerSpec + static_cast<size_t>(t - 1) * numFreqBins;
+        const float* cur  = powerSpec + static_cast<size_t>(t) * numFreqBins;
         float sum = 0.0f;
         for (int k = 1; k <= maxBin; ++k) {
-            float v = std::log1p(cur[k]);
-            float diff = v - prevLog[static_cast<size_t>(k)];
-            if (diff > 0.0f) sum += diff;
-            prevLog[static_cast<size_t>(k)] = v;
+            float c = cur[k];
+            float p = prev[k];
+            if (c > p) {
+                sum += std::log((1.0f + c) / (1.0f + p));
+            }
         }
         flux[static_cast<size_t>(t)] = sum;
     }
@@ -90,24 +95,33 @@ bool BeatDetector::detectFromPowerSpec(const float* powerSpec, int numFreqBins, 
     const int acfOffset = (numFrames - acfFrames) / 2;
 
     if (maxLag > minLag && acfFrames > maxLag + 4) {
-        for (int lag = minLag; lag <= maxLag; ++lag) {
+        int numLags = maxLag - minLag + 1;
+        std::vector<double> lagScores(static_cast<size_t>(numLags), -1.0);
+        const float* base = onsetEnv.data() + acfOffset;
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int idx = 0; idx < numLags; ++idx) {
+            int lag = minLag + idx;
             double corr = 0.0;
             int count = acfFrames - lag;
-            const float* a = onsetEnv.data() + acfOffset;
-            const float* b = a + lag;
+            const float* b = base + lag;
             for (int i = 0; i < count; ++i) {
-                corr += static_cast<double>(a[i]) * b[i];
+                corr += static_cast<double>(base[i]) * b[i];
             }
             corr /= static_cast<double>(count);
 
             float candBpm = 60.0f * fps / static_cast<float>(lag);
             double logRatio = std::log2(static_cast<double>(candBpm) / 120.0);
             double prior = std::exp(-0.5 * logRatio * logRatio);
-            double weighted = corr * prior;
+            lagScores[static_cast<size_t>(idx)] = corr * prior;
+        }
 
-            if (weighted > bestScore) {
-                bestScore = weighted;
-                bestLag = lag;
+        for (int idx = 0; idx < numLags; ++idx) {
+            if (lagScores[static_cast<size_t>(idx)] > bestScore) {
+                bestScore = lagScores[static_cast<size_t>(idx)];
+                bestLag = minLag + idx;
             }
         }
     }

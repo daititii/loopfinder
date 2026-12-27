@@ -233,8 +233,46 @@ void refinePairJoint(const float* audio, int64_t nFrames, int channels,
     outE = bestE;
 }
 
+struct RefineScratch {
+    int cachedNFFT = 0;
+    kiss_fftr_cfg fwd = nullptr;
+    kiss_fftr_cfg inv = nullptr;
+    std::vector<float> tpl;
+    std::vector<float> src;
+    std::vector<double> srcSq;
+    std::vector<kiss_fft_cpx> fSrc;
+    std::vector<kiss_fft_cpx> fTpl;
+    std::vector<kiss_fft_cpx> fProd;
+    std::vector<float> cc;
+
+    ~RefineScratch() {
+        if (fwd) kiss_fftr_free(fwd);
+        if (inv) kiss_fftr_free(inv);
+    }
+
+    bool ensureFFT(int nFFT) {
+        if (cachedNFFT == nFFT && fwd && inv) return true;
+        if (fwd) { kiss_fftr_free(fwd); fwd = nullptr; }
+        if (inv) { kiss_fftr_free(inv); inv = nullptr; }
+        cachedNFFT = 0;
+        fwd = kiss_fftr_alloc(nFFT, 0, nullptr, nullptr);
+        inv = kiss_fftr_alloc(nFFT, 1, nullptr, nullptr);
+        if (!fwd || !inv) return false;
+        cachedNFFT = nFFT;
+        int nBins = nFFT / 2 + 1;
+        tpl.resize(static_cast<size_t>(nFFT));
+        src.resize(static_cast<size_t>(nFFT));
+        fSrc.resize(static_cast<size_t>(nBins));
+        fTpl.resize(static_cast<size_t>(nBins));
+        fProd.resize(static_cast<size_t>(nBins));
+        cc.resize(static_cast<size_t>(nFFT));
+        return true;
+    }
+};
+
 void refineLoopTransition(const float* audio, int64_t nFrames, int channels,
                           int sampleRate, int64_t startSample, int64_t endSample,
+                          RefineScratch& scratch,
                           int64_t& outStart, int64_t& outEnd) {
     if (!audio || nFrames < 4 || channels <= 0) {
         outStart = std::max<int64_t>(0, std::min(startSample, std::max<int64_t>(0, nFrames - 1)));
@@ -264,61 +302,54 @@ void refineLoopTransition(const float* audio, int64_t nFrames, int channels,
         int nFFT    = nextPow2(srcLen + tplLen - 1);
         int nBins   = nFFT / 2 + 1;
 
-        std::vector<float> tpl(static_cast<size_t>(nFFT), 0.0f);
-        std::vector<float> src(static_cast<size_t>(nFFT), 0.0f);
+        if (scratch.ensureFFT(nFFT)) {
+            std::fill(scratch.tpl.begin(), scratch.tpl.end(), 0.0f);
+            std::fill(scratch.src.begin(), scratch.src.end(), 0.0f);
 
-        const float invCh = 1.0f / static_cast<float>(channels);
-        double tplMean = 0.0;
-        for (int i = 0; i < tplLen; ++i) {
-            const float* f = audio + (s0 - halfWin + i) * channels;
-            float sum = 0.0f;
-            for (int c = 0; c < channels; ++c) sum += f[c];
-            float v = sum * invCh;
-            tpl[static_cast<size_t>(i)] = v;
-            tplMean += v;
-        }
-        tplMean /= tplLen;
-
-        double tplNormSq = 0.0;
-        for (int i = 0; i < tplLen; ++i) {
-            tpl[static_cast<size_t>(i)] -= static_cast<float>(tplMean);
-            double v = tpl[static_cast<size_t>(i)];
-            tplNormSq += v * v;
-        }
-        double tplNorm = std::sqrt(tplNormSq);
-
-        if (tplNorm > 1e-6) {
-            std::vector<double> srcSq(static_cast<size_t>(srcLen) + 1, 0.0);
-            for (int i = 0; i < srcLen; ++i) {
-                const float* f = audio + (e0 - halfWin - maxLag + i) * channels;
+            const float invCh = 1.0f / static_cast<float>(channels);
+            double tplMean = 0.0;
+            for (int i = 0; i < tplLen; ++i) {
+                const float* f = audio + (s0 - halfWin + i) * channels;
                 float sum = 0.0f;
                 for (int c = 0; c < channels; ++c) sum += f[c];
                 float v = sum * invCh;
-                src[static_cast<size_t>(i)] = v;
-                srcSq[static_cast<size_t>(i) + 1] = srcSq[static_cast<size_t>(i)] + static_cast<double>(v) * v;
+                scratch.tpl[static_cast<size_t>(i)] = v;
+                tplMean += v;
             }
+            tplMean /= tplLen;
 
-            kiss_fftr_cfg fwd = kiss_fftr_alloc(nFFT, 0, nullptr, nullptr);
-            kiss_fftr_cfg inv = kiss_fftr_alloc(nFFT, 1, nullptr, nullptr);
-            if (fwd && inv) {
-                std::vector<kiss_fft_cpx> fSrc(static_cast<size_t>(nBins));
-                std::vector<kiss_fft_cpx> fTpl(static_cast<size_t>(nBins));
-                std::vector<kiss_fft_cpx> fProd(static_cast<size_t>(nBins));
-                std::vector<float> cc(static_cast<size_t>(nFFT));
+            double tplNormSq = 0.0;
+            for (int i = 0; i < tplLen; ++i) {
+                scratch.tpl[static_cast<size_t>(i)] -= static_cast<float>(tplMean);
+                double v = scratch.tpl[static_cast<size_t>(i)];
+                tplNormSq += v * v;
+            }
+            double tplNorm = std::sqrt(tplNormSq);
 
-                kiss_fftr(fwd, src.data(), fSrc.data());
-                kiss_fftr(fwd, tpl.data(), fTpl.data());
+            if (tplNorm > 1e-6) {
+                scratch.srcSq.assign(static_cast<size_t>(srcLen) + 1, 0.0);
+                for (int i = 0; i < srcLen; ++i) {
+                    const float* f = audio + (e0 - halfWin - maxLag + i) * channels;
+                    float sum = 0.0f;
+                    for (int c = 0; c < channels; ++c) sum += f[c];
+                    float v = sum * invCh;
+                    scratch.src[static_cast<size_t>(i)] = v;
+                    scratch.srcSq[static_cast<size_t>(i) + 1] =
+                        scratch.srcSq[static_cast<size_t>(i)] + static_cast<double>(v) * v;
+                }
+
+                kiss_fftr(scratch.fwd, scratch.src.data(), scratch.fSrc.data());
+                kiss_fftr(scratch.fwd, scratch.tpl.data(), scratch.fTpl.data());
 
                 for (int k = 0; k < nBins; ++k) {
-                    // fSrc * conj(fTpl)
-                    fProd[static_cast<size_t>(k)].r =
-                        fSrc[static_cast<size_t>(k)].r * fTpl[static_cast<size_t>(k)].r +
-                        fSrc[static_cast<size_t>(k)].i * fTpl[static_cast<size_t>(k)].i;
-                    fProd[static_cast<size_t>(k)].i =
-                        fSrc[static_cast<size_t>(k)].i * fTpl[static_cast<size_t>(k)].r -
-                        fSrc[static_cast<size_t>(k)].r * fTpl[static_cast<size_t>(k)].i;
+                    scratch.fProd[static_cast<size_t>(k)].r =
+                        scratch.fSrc[static_cast<size_t>(k)].r * scratch.fTpl[static_cast<size_t>(k)].r +
+                        scratch.fSrc[static_cast<size_t>(k)].i * scratch.fTpl[static_cast<size_t>(k)].i;
+                    scratch.fProd[static_cast<size_t>(k)].i =
+                        scratch.fSrc[static_cast<size_t>(k)].i * scratch.fTpl[static_cast<size_t>(k)].r -
+                        scratch.fSrc[static_cast<size_t>(k)].r * scratch.fTpl[static_cast<size_t>(k)].i;
                 }
-                kiss_fftri(inv, fProd.data(), cc.data());
+                kiss_fftri(scratch.inv, scratch.fProd.data(), scratch.cc.data());
 
                 int numLags = 2 * maxLag + 1;
                 double invNFFT = 1.0 / static_cast<double>(nFFT);
@@ -327,9 +358,9 @@ void refineLoopTransition(const float* audio, int64_t nFrames, int channels,
 
                 for (int idx = 0; idx < numLags; ++idx) {
                     double energy = std::max(
-                        srcSq[static_cast<size_t>(tplLen + idx)] - srcSq[static_cast<size_t>(idx)],
+                        scratch.srcSq[static_cast<size_t>(tplLen + idx)] - scratch.srcSq[static_cast<size_t>(idx)],
                         1e-12);
-                    double corr = (static_cast<double>(cc[static_cast<size_t>(idx)]) * invNFFT)
+                    double corr = (static_cast<double>(scratch.cc[static_cast<size_t>(idx)]) * invNFFT)
                                   / (tplNorm * std::sqrt(energy));
                     if (corr > bestCorr) {
                         bestCorr = corr;
@@ -342,8 +373,6 @@ void refineLoopTransition(const float* audio, int64_t nFrames, int channels,
                     if (e0 + lag > s0) eAligned = e0 + lag;
                 }
             }
-            if (fwd) kiss_fftr_free(fwd);
-            if (inv) kiss_fftr_free(inv);
         }
     }
 
@@ -493,7 +522,7 @@ void LoopFinder::findCandidatePairs(const std::vector<float>& chromaFlat, int nu
     const int numBeats = static_cast<int>(beats.size());
     std::vector<float> beatChroma(static_cast<size_t>(numBeats) * 12, 0.0f);
     std::vector<float> beatPeakDb(static_cast<size_t>(numBeats), 0.0f);
-    std::vector<float> beatNoteThresh(static_cast<size_t>(numBeats), 0.0f);
+    std::vector<float> beatNoteThreshSq(static_cast<size_t>(numBeats), 0.0f);
 
     for (int i = 0; i < numBeats; ++i) {
         int f = beats[static_cast<size_t>(i)];
@@ -502,24 +531,80 @@ void LoopFinder::findCandidatePairs(const std::vector<float>& chromaFlat, int nu
         float* dst = beatChroma.data() + static_cast<size_t>(i) * 12;
         for (int c = 0; c < 12; ++c) dst[c] = src[c];
         beatPeakDb[static_cast<size_t>(i)] = framePeakDb[static_cast<size_t>(f)];
-        beatNoteThresh[static_cast<size_t>(i)] = vectorNorm12(dst) * noteDevThreshold;
+        float th = vectorNorm12(dst) * noteDevThreshold;
+        beatNoteThreshSq[static_cast<size_t>(i)] = th * th;
     }
 
+#ifdef _OPENMP
+    const int numThreads = omp_get_max_threads();
+    std::vector<std::vector<LoopPoint>> threadCands(static_cast<size_t>(numThreads));
+    #pragma omp parallel
+    {
+        auto& local = threadCands[static_cast<size_t>(omp_get_thread_num())];
+        #pragma omp for schedule(dynamic, 32)
+        for (int endIdx = 0; endIdx < numBeats; ++endIdx) {
+            int loopEnd = beats[static_cast<size_t>(endIdx)];
+            if (loopEnd < 0 || loopEnd >= numFrames) continue;
+            const float loudEnd = beatPeakDb[static_cast<size_t>(endIdx)];
+            const float* chromaEnd = beatChroma.data() + static_cast<size_t>(endIdx) * 12;
+            const float noteThreshSq = beatNoteThreshSq[static_cast<size_t>(endIdx)];
+
+            int maxValidStart = loopEnd - minLoopFrames;
+            auto it = std::upper_bound(beats.begin(), beats.begin() + endIdx, maxValidStart);
+            int startHi = static_cast<int>(it - beats.begin()) - 1;
+
+            for (int startIdx = startHi; startIdx >= 0; --startIdx) {
+                int loopStart = beats[static_cast<size_t>(startIdx)];
+                if (loopStart < 0 || loopStart >= numFrames) continue;
+                int loopLen = loopEnd - loopStart;
+                if (loopLen > maxLoopFrames) break;
+
+                float loudDiff = std::abs(loudEnd - beatPeakDb[static_cast<size_t>(startIdx)]);
+                if (loudDiff > maxLoudnessDiffDb) continue;
+
+                const float* chromaStart = beatChroma.data() + static_cast<size_t>(startIdx) * 12;
+                float distSq = 0.0f;
+                for (int c = 0; c < 12; ++c) {
+                    float d = chromaEnd[c] - chromaStart[c];
+                    distSq += d * d;
+                }
+                if (distSq > noteThreshSq) continue;
+
+                LoopPoint lp;
+                lp.loopStart      = loopStart;
+                lp.loopEnd        = loopEnd;
+                lp.loopStartFrame = loopStart;
+                lp.loopEndFrame   = loopEnd;
+                lp.noteDiff       = std::sqrt(distSq);
+                lp.loudnessDiff   = loudDiff;
+                lp.score          = 0.0f;
+                local.push_back(lp);
+            }
+        }
+    }
+    size_t totalFound = 0;
+    for (const auto& v : threadCands) totalFound += v.size();
+    candidates.reserve(totalFound);
+    for (auto& v : threadCands) {
+        candidates.insert(candidates.end(), v.begin(), v.end());
+    }
+#else
     for (int endIdx = 0; endIdx < numBeats; ++endIdx) {
         int loopEnd = beats[static_cast<size_t>(endIdx)];
         if (loopEnd < 0 || loopEnd >= numFrames) continue;
         const float loudEnd = beatPeakDb[static_cast<size_t>(endIdx)];
         const float* chromaEnd = beatChroma.data() + static_cast<size_t>(endIdx) * 12;
-        const float noteThreshSq = beatNoteThresh[static_cast<size_t>(endIdx)] *
-                                   beatNoteThresh[static_cast<size_t>(endIdx)];
+        const float noteThreshSq = beatNoteThreshSq[static_cast<size_t>(endIdx)];
 
-        for (int startIdx = endIdx - 1; startIdx >= 0; --startIdx) {
+        int maxValidStart = loopEnd - minLoopFrames;
+        auto it = std::upper_bound(beats.begin(), beats.begin() + endIdx, maxValidStart);
+        int startHi = static_cast<int>(it - beats.begin()) - 1;
+
+        for (int startIdx = startHi; startIdx >= 0; --startIdx) {
             int loopStart = beats[static_cast<size_t>(startIdx)];
             if (loopStart < 0 || loopStart >= numFrames) continue;
             int loopLen = loopEnd - loopStart;
-
             if (loopLen > maxLoopFrames) break;
-            if (loopLen < minLoopFrames) continue;
 
             float loudDiff = std::abs(loudEnd - beatPeakDb[static_cast<size_t>(startIdx)]);
             if (loudDiff > maxLoudnessDiffDb) continue;
@@ -543,6 +628,7 @@ void LoopFinder::findCandidatePairs(const std::vector<float>& chromaFlat, int nu
             candidates.push_back(lp);
         }
     }
+#endif
     LF_LOG("[findCandidatePairs] beats=%d found=%zu", numBeats, candidates.size());
 }
 
@@ -616,18 +702,11 @@ void LoopFinder::scoreCandidates(const std::vector<float>& chromaFlat, int numFr
     const int boundaryWinFrames = std::max(2, static_cast<int>(kBoundaryLoudnessWindowSec * sampleRate / hopSize));
     const int macroWinFrames    = std::max(4, static_cast<int>(kMacroLoudnessWindowSec * sampleRate / hopSize));
 
-    const int numCand = static_cast<int>(candidates.size());
-
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
-#endif
-    for (int idx = 0; idx < numCand; ++idx) {
-        auto& lp = candidates[static_cast<size_t>(idx)];
+    auto evalCandidate = [&](const LoopPoint& lp, int stride) -> float {
         int b1 = lp.loopStartFrame;
         int b2 = lp.loopEndFrame;
         if (b1 < 0 || b1 >= numFrames || b2 < 0 || b2 >= numFrames) {
-            lp.score = 0.0f;
-            continue;
+            return 0.0f;
         }
 
         // 1. Lookahead similarity
@@ -636,7 +715,7 @@ void LoopFinder::scoreCandidates(const std::vector<float>& chromaFlat, int numFr
         if (maxLA > 0) {
             float sum = 0.0f, wSum = 0.0f;
             if (maxLA >= minValidFrames) {
-                for (int i = 0; i < maxLA; ++i) {
+                for (int i = 0; i < maxLA; i += stride) {
                     const float* ca = normChroma.data() + static_cast<size_t>(b1 + i) * 12;
                     const float* cb = normChroma.data() + static_cast<size_t>(b2 + i) * 12;
                     float w = weights[static_cast<size_t>(i)];
@@ -644,13 +723,12 @@ void LoopFinder::scoreCandidates(const std::vector<float>& chromaFlat, int numFr
                     wSum += w;
                 }
             } else {
-                // Guard against tiny boundary fragments (< 25% of testOffsetFrames)
-                for (int i = 0; i < maxLA; ++i) {
+                for (int i = 0; i < maxLA; i += stride) {
                     const float* ca = normChroma.data() + static_cast<size_t>(b1 + i) * 12;
                     const float* cb = normChroma.data() + static_cast<size_t>(b2 + i) * 12;
                     sum += dotProduct12(ca, cb) * weights[static_cast<size_t>(i)];
                 }
-                for (int i = 0; i < minValidFrames; ++i)
+                for (int i = 0; i < minValidFrames; i += stride)
                     wSum += weights[static_cast<size_t>(i)];
             }
             if (wSum > 0.0f) laScore = sum / wSum;
@@ -665,7 +743,7 @@ void LoopFinder::scoreCandidates(const std::vector<float>& chromaFlat, int numFr
             float sum = 0.0f, wSum = 0.0f;
             if (maxLB >= minValidFrames) {
                 int wOff = testOffsetFrames - maxLB;
-                for (int i = 0; i < maxLB; ++i) {
+                for (int i = 0; i < maxLB; i += stride) {
                     const float* ca = normChroma.data() + static_cast<size_t>(b1s + i) * 12;
                     const float* cb = normChroma.data() + static_cast<size_t>(b2s + i) * 12;
                     float w = revWeights[static_cast<size_t>(wOff + i)];
@@ -674,13 +752,13 @@ void LoopFinder::scoreCandidates(const std::vector<float>& chromaFlat, int numFr
                 }
             } else {
                 int wOff = testOffsetFrames - maxLB;
-                for (int i = 0; i < maxLB; ++i) {
+                for (int i = 0; i < maxLB; i += stride) {
                     const float* ca = normChroma.data() + static_cast<size_t>(b1s + i) * 12;
                     const float* cb = normChroma.data() + static_cast<size_t>(b2s + i) * 12;
                     sum += dotProduct12(ca, cb) * revWeights[static_cast<size_t>(wOff + i)];
                 }
                 int minOff = testOffsetFrames - minValidFrames;
-                for (int i = minOff; i < testOffsetFrames; ++i)
+                for (int i = minOff; i < testOffsetFrames; i += stride)
                     wSum += revWeights[static_cast<size_t>(i)];
             }
             if (wSum > 0.0f) lbScore = sum / wSum;
@@ -714,7 +792,38 @@ void LoopFinder::scoreCandidates(const std::vector<float>& chromaFlat, int numFr
             }
         }
 
-        lp.score = score;
+        return score;
+    };
+
+    // Coarse-to-fine scoring when candidate count is large (> 1000)
+    constexpr int kCoarseTrigger = 1000;
+    constexpr int kCoarseKeep    = 600;
+    constexpr int kCoarseStride  = 4;
+
+    if (static_cast<int>(candidates.size()) > kCoarseTrigger && testOffsetFrames >= 16) {
+        const int nCoarse = static_cast<int>(candidates.size());
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int idx = 0; idx < nCoarse; ++idx) {
+            candidates[static_cast<size_t>(idx)].score =
+                evalCandidate(candidates[static_cast<size_t>(idx)], kCoarseStride);
+        }
+
+        std::nth_element(candidates.begin(), candidates.begin() + kCoarseKeep, candidates.end(),
+                         [](const LoopPoint& a, const LoopPoint& b) {
+                             return a.score > b.score;
+                         });
+        candidates.resize(static_cast<size_t>(kCoarseKeep));
+    }
+
+    const int numCand = static_cast<int>(candidates.size());
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int idx = 0; idx < numCand; ++idx) {
+        candidates[static_cast<size_t>(idx)].score =
+            evalCandidate(candidates[static_cast<size_t>(idx)], 1);
     }
 
     std::sort(candidates.begin(), candidates.end(),
@@ -1011,19 +1120,47 @@ std::vector<LoopPoint> LoopFinder::analyzeImpl(const float* monoSignal, int sign
     t0 = t1;
 
     // 9. Frame-level pre-dedup & cap before sample-level transition refinement
-    const int maxToRefine = std::max(200, config.topN * 20);
+    //    Deduplicate near-identical frame pairs (within 3 frames ~35ms < 50ms sample dedup)
+    //    so we don't waste refinement work on redundant neighbors.
+    if (candidates.size() > 1) {
+        deduplicateSamplePairs(candidates, 3);
+    }
+    const int maxToRefine = std::max(80, config.topN * 12);
     if (static_cast<int>(candidates.size()) > maxToRefine) {
         candidates.resize(static_cast<size_t>(maxToRefine));
     }
 
-    // 10. Convert to original sample coordinates & multi-channel transition refinement
-    for (auto& lp : candidates) {
-        int64_t rawStart = static_cast<int64_t>(lp.loopStartFrame) * config.hopSize + trimStart;
-        int64_t rawEnd   = static_cast<int64_t>(lp.loopEndFrame) * config.hopSize + trimStart;
-        if (config.enableTransitionRefine && playbackInterleaved && playbackFrames >= 4) {
+    // 10. Convert to original sample coordinates & parallel multi-channel transition refinement
+    const int numRefine = static_cast<int>(candidates.size());
+    if (config.enableTransitionRefine && playbackInterleaved && playbackFrames >= 4) {
+#ifdef _OPENMP
+        #pragma omp parallel
+        {
+            RefineScratch scratch;
+            #pragma omp for schedule(dynamic, 4)
+            for (int i = 0; i < numRefine; ++i) {
+                auto& lp = candidates[static_cast<size_t>(i)];
+                int64_t rawStart = static_cast<int64_t>(lp.loopStartFrame) * config.hopSize + trimStart;
+                int64_t rawEnd   = static_cast<int64_t>(lp.loopEndFrame) * config.hopSize + trimStart;
+                refineLoopTransition(playbackInterleaved, playbackFrames, playbackChannels,
+                                     sampleRate, rawStart, rawEnd, scratch, lp.loopStart, lp.loopEnd);
+            }
+        }
+#else
+        RefineScratch scratch;
+        for (int i = 0; i < numRefine; ++i) {
+            auto& lp = candidates[static_cast<size_t>(i)];
+            int64_t rawStart = static_cast<int64_t>(lp.loopStartFrame) * config.hopSize + trimStart;
+            int64_t rawEnd   = static_cast<int64_t>(lp.loopEndFrame) * config.hopSize + trimStart;
             refineLoopTransition(playbackInterleaved, playbackFrames, playbackChannels,
-                                 sampleRate, rawStart, rawEnd, lp.loopStart, lp.loopEnd);
-        } else {
+                                 sampleRate, rawStart, rawEnd, scratch, lp.loopStart, lp.loopEnd);
+        }
+#endif
+    } else {
+        for (int i = 0; i < numRefine; ++i) {
+            auto& lp = candidates[static_cast<size_t>(i)];
+            int64_t rawStart = static_cast<int64_t>(lp.loopStartFrame) * config.hopSize + trimStart;
+            int64_t rawEnd   = static_cast<int64_t>(lp.loopEndFrame) * config.hopSize + trimStart;
             lp.loopStart = std::max<int64_t>(0, std::min(rawStart, std::max<int64_t>(0, playbackFrames - 1)));
             lp.loopEnd   = std::max<int64_t>(0, std::min(rawEnd, std::max<int64_t>(0, playbackFrames - 1)));
         }
@@ -1032,13 +1169,33 @@ std::vector<LoopPoint> LoopFinder::analyzeImpl(const float* monoSignal, int sign
     // 11. Residual sample-level crackle penalty
     if (config.enableTransitionRefine && playbackInterleaved && playbackFrames >= 4) {
         float playbackPeak = 0.0f;
-        const size_t totalScalars = static_cast<size_t>(playbackFrames) * static_cast<size_t>(playbackChannels);
-        for (size_t i = 0; i < totalScalars; ++i) {
+        const int64_t totalScalars = playbackFrames * static_cast<int64_t>(playbackChannels);
+#ifdef _OPENMP
+        #pragma omp parallel
+        {
+            float localPeak = 0.0f;
+            #pragma omp for schedule(static)
+            for (int64_t i = 0; i < totalScalars; ++i) {
+                float a = std::abs(playbackInterleaved[i]);
+                if (a > localPeak) localPeak = a;
+            }
+            #pragma omp critical
+            {
+                if (localPeak > playbackPeak) playbackPeak = localPeak;
+            }
+        }
+#else
+        for (int64_t i = 0; i < totalScalars; ++i) {
             float a = std::abs(playbackInterleaved[i]);
             if (a > playbackPeak) playbackPeak = a;
         }
+#endif
         if (playbackPeak > 1e-8f) {
-            for (auto& lp : candidates) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (int i = 0; i < numRefine; ++i) {
+                auto& lp = candidates[static_cast<size_t>(i)];
                 float excess = transitionCrackleExcess(
                     playbackInterleaved, playbackFrames, playbackChannels,
                     playbackPeak, lp.loopStart, lp.loopEnd);
