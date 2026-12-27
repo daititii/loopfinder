@@ -12,11 +12,16 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #define DR_WAV_IMPLEMENTATION
 #include "dr_wav.h"
@@ -120,80 +125,49 @@ void AudioDecoder::prepareMonoFromInterleaved(const float* interleaved, int64_t 
     constexpr float   kTopDb  = 40.0f;
     const int64_t numBlocks = (numFrames + kHopLen - 1) / kHopLen;
 
-    std::vector<float> mono(static_cast<size_t>(numFrames));
+    // Single-threaded sequential allocation & scan avoids Windows/Android kernel page-fault
+    // lock contention across threads on freshly allocated buffers.
+    outMono.resize(static_cast<size_t>(numFrames));
     std::vector<double> blockSumSq(static_cast<size_t>(numBlocks), 0.0);
     float maxAbs = 0.0f;
-
     const float invCh = 1.0f / static_cast<float>(channels);
 
-    // Pass 1: Fused downmix + peak abs + 512-sample block energy (single read of interleaved)
-#ifdef _OPENMP
-    #pragma omp parallel
-    {
-        float localMax = 0.0f;
-        #pragma omp for schedule(static)
-        for (int64_t b = 0; b < numBlocks; ++b) {
-            int64_t lo = b * kHopLen;
-            int64_t hi = std::min(numFrames, lo + kHopLen);
-            double sumSq = 0.0;
-            if (channels == 1) {
-                for (int64_t i = lo; i < hi; ++i) {
-                    float v = interleaved[i];
-                    mono[static_cast<size_t>(i)] = v;
-                    float a = std::abs(v);
-                    if (a > localMax) localMax = a;
-                    sumSq += static_cast<double>(v) * v;
-                }
-            } else if (channels == 2) {
-                for (int64_t i = lo; i < hi; ++i) {
-                    const float* f = interleaved + i * 2;
-                    float v = (f[0] + f[1]) * 0.5f;
-                    mono[static_cast<size_t>(i)] = v;
-                    float a = std::abs(v);
-                    if (a > localMax) localMax = a;
-                    sumSq += static_cast<double>(v) * v;
-                }
-            } else {
-                for (int64_t i = lo; i < hi; ++i) {
-                    const float* f = interleaved + i * channels;
-                    float s = 0.0f;
-                    for (int ch = 0; ch < channels; ++ch) s += f[ch];
-                    float v = s * invCh;
-                    mono[static_cast<size_t>(i)] = v;
-                    float a = std::abs(v);
-                    if (a > localMax) localMax = a;
-                    sumSq += static_cast<double>(v) * v;
-                }
-            }
-            blockSumSq[static_cast<size_t>(b)] = sumSq;
-        }
-        #pragma omp critical
-        {
-            if (localMax > maxAbs) maxAbs = localMax;
-        }
-    }
-#else
+    // Pass 1: Fused downmix + peak abs + 512-sample block energy (single sequential read)
     for (int64_t b = 0; b < numBlocks; ++b) {
         int64_t lo = b * kHopLen;
         int64_t hi = std::min(numFrames, lo + kHopLen);
         double sumSq = 0.0;
-        for (int64_t i = lo; i < hi; ++i) {
-            float v = 0.0f;
-            if (channels == 1) {
-                v = interleaved[i];
-            } else {
-                const float* f = interleaved + i * channels;
-                for (int ch = 0; ch < channels; ++ch) v += f[ch];
-                v *= invCh;
+        if (channels == 1) {
+            for (int64_t i = lo; i < hi; ++i) {
+                float v = interleaved[i];
+                outMono[static_cast<size_t>(i)] = v;
+                float a = std::abs(v);
+                if (a > maxAbs) maxAbs = a;
+                sumSq += static_cast<double>(v) * v;
             }
-            mono[static_cast<size_t>(i)] = v;
-            float a = std::abs(v);
-            if (a > maxAbs) maxAbs = a;
-            sumSq += static_cast<double>(v) * v;
+        } else if (channels == 2) {
+            for (int64_t i = lo; i < hi; ++i) {
+                const float* f = interleaved + i * 2;
+                float v = (f[0] + f[1]) * 0.5f;
+                outMono[static_cast<size_t>(i)] = v;
+                float a = std::abs(v);
+                if (a > maxAbs) maxAbs = a;
+                sumSq += static_cast<double>(v) * v;
+            }
+        } else {
+            for (int64_t i = lo; i < hi; ++i) {
+                const float* f = interleaved + i * channels;
+                float s = 0.0f;
+                for (int ch = 0; ch < channels; ++ch) s += f[ch];
+                float v = s * invCh;
+                outMono[static_cast<size_t>(i)] = v;
+                float a = std::abs(v);
+                if (a > maxAbs) maxAbs = a;
+                sumSq += static_cast<double>(v) * v;
+            }
         }
         blockSumSq[static_cast<size_t>(b)] = sumSq;
     }
-#endif
 
     // O(numFrames / 512) silence trim via 4-block sliding sum (exact match to frameLen=2048, hop=512)
     const int64_t numWinFrames = numFrames / kHopLen + 1;
@@ -229,24 +203,17 @@ void AudioDecoder::prepareMonoFromInterleaved(const float* interleaved, int64_t 
     const int64_t trimmedLen = cutEnd - cutStart;
     const float invMax = (maxAbs > 1e-8f) ? (1.0f / maxAbs) : 1.0f;
 
-    // Pass 2: Normalize + trim in one pass
-    if (cutStart == 0 && cutEnd == numFrames) {
-        if (maxAbs > 1e-8f) {
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(static)
-#endif
-            for (int64_t i = 0; i < numFrames; ++i)
-                mono[static_cast<size_t>(i)] *= invMax;
+    // Pass 2: In-place trim + normalize (no second mono buffer allocation or page faults)
+    if (cutStart > 0) {
+        for (int64_t i = 0; i < trimmedLen; ++i) {
+            outMono[static_cast<size_t>(i)] = outMono[static_cast<size_t>(cutStart + i)] * invMax;
         }
-        outMono = std::move(mono);
-    } else {
-        outMono.resize(static_cast<size_t>(trimmedLen));
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static)
-#endif
-        for (int64_t i = 0; i < trimmedLen; ++i)
-            outMono[static_cast<size_t>(i)] = mono[static_cast<size_t>(cutStart + i)] * invMax;
+    } else if (maxAbs > 1e-8f) {
+        for (int64_t i = 0; i < trimmedLen; ++i) {
+            outMono[static_cast<size_t>(i)] *= invMax;
+        }
     }
+    outMono.resize(static_cast<size_t>(trimmedLen));
 }
 
 void AudioDecoder::finalizeFromInterleaved(std::vector<float>&& interleaved,
@@ -298,12 +265,13 @@ bool AudioDecoder::decodeWAV(const char* path, PCMData& out) {
 }
 
 bool AudioDecoder::decodeFLAC(const char* path, PCMData& out) {
-#ifdef _WIN32
-    std::wstring wpath = pathToWide(path);
-    drflac* flac = wpath.empty() ? nullptr : drflac_open_file_w(wpath.c_str(), nullptr);
-#else
-    drflac* flac = drflac_open_file(path, nullptr);
+#ifdef LOOPFINDER_DEBUG
+    auto readStart = std::chrono::steady_clock::now();
 #endif
+    std::vector<unsigned char> fileBytes;
+    if (!readFileBytes(path, fileBytes)) return false;
+
+    drflac* flac = drflac_open_memory(fileBytes.data(), fileBytes.size(), nullptr);
     if (!flac) return false;
 
     const int sampleRate = static_cast<int>(flac->sampleRate);
@@ -315,11 +283,68 @@ bool AudioDecoder::decodeFLAC(const char* path, PCMData& out) {
     }
 
     std::vector<float> interleaved(static_cast<size_t>(totalFrames) * channels);
-#ifdef LOOPFINDER_DEBUG
-    auto readStart = std::chrono::steady_clock::now();
+    drflac_uint64 framesRead = 0;
+
+#ifdef _OPENMP
+    constexpr drflac_uint64 kMinParallelFrames = 262144;  // ~6s at 44.1 kHz
+    const int numChunks = (totalFrames >= kMinParallelFrames)
+                          ? std::min(4, omp_get_max_threads())
+                          : 1;
+    if (numChunks >= 2) {
+        drflac_close(flac);
+        flac = nullptr;
+
+        std::atomic<bool> parallelOk{true};
+        #pragma omp parallel num_threads(numChunks)
+        {
+            const int tid = omp_get_thread_num();
+            const int nT  = omp_get_num_threads();
+            const drflac_uint64 startFrame = (totalFrames * static_cast<drflac_uint64>(tid)) / static_cast<drflac_uint64>(nT);
+            const drflac_uint64 endFrame   = (totalFrames * static_cast<drflac_uint64>(tid + 1)) / static_cast<drflac_uint64>(nT);
+            const drflac_uint64 wantFrames = endFrame - startFrame;
+
+            if (wantFrames > 0 && parallelOk.load(std::memory_order_relaxed)) {
+                drflac* tf = drflac_open_memory(fileBytes.data(), fileBytes.size(), nullptr);
+                if (!tf) {
+                    parallelOk.store(false, std::memory_order_relaxed);
+                } else {
+                    bool ok = true;
+                    if (startFrame > 0 && !drflac_seek_to_pcm_frame(tf, startFrame)) {
+                        ok = false;
+                    }
+                    if (ok) {
+                        float* dst = interleaved.data() + static_cast<size_t>(startFrame) * channels;
+                        drflac_uint64 got = drflac_read_pcm_frames_f32(tf, wantFrames, dst);
+                        if (got != wantFrames) ok = false;
+                    }
+                    drflac_close(tf);
+                    if (!ok) parallelOk.store(false, std::memory_order_relaxed);
+                }
+            }
+        }
+
+        if (parallelOk.load(std::memory_order_relaxed)) {
+            framesRead = totalFrames;
+        } else {
+            // Seamless single-threaded fallback for non-seekable streams
+            flac = drflac_open_memory(fileBytes.data(), fileBytes.size(), nullptr);
+            if (!flac) return false;
+            framesRead = drflac_read_pcm_frames_f32(flac, totalFrames, interleaved.data());
+            drflac_close(flac);
+            flac = nullptr;
+        }
+    } else
 #endif
-    drflac_uint64 framesRead = drflac_read_pcm_frames_f32(flac, totalFrames, interleaved.data());
-    drflac_close(flac);
+    {
+        framesRead = drflac_read_pcm_frames_f32(flac, totalFrames, interleaved.data());
+        drflac_close(flac);
+        flac = nullptr;
+    }
+
+    // Release compressed file bytes before mono preprocessing to reduce peak memory
+    fileBytes.clear();
+    fileBytes.shrink_to_fit();
+
 #ifdef LOOPFINDER_DEBUG
     auto readEnd = std::chrono::steady_clock::now();
     LF_DECODER_PERF("flacRead", readStart, readEnd);
