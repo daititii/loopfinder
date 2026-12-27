@@ -38,6 +38,8 @@ loopfinder/
 | **stb** | `stb_vorbis.c` | Public Domain / MIT | https://github.com/nothings/stb |
 | **PFFFT** | `pffft.h`, `pffft.c` | FFTPACK (BSD-like) | https://github.com/surge-synthesizer/pffft |
 
+完整第三方许可证与二进制分发声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+
 ## 构建
 
 ### 桌面端 (测试用)

@@ -16,6 +16,13 @@
 
 #ifdef _OPENMP
 #include <omp.h>
+static inline int lfOmpThreads() {
+#ifdef __ANDROID__
+    return std::max(1, std::min(4, omp_get_max_threads()));
+#else
+    return std::max(1, omp_get_max_threads());
+#endif
+}
 #endif
 
 #ifdef LOOPFINDER_DEBUG
@@ -553,9 +560,9 @@ void LoopFinder::findCandidatePairs(const std::vector<float>& chromaFlat, int nu
     }
 
 #ifdef _OPENMP
-    const int numThreads = omp_get_max_threads();
+    const int numThreads = lfOmpThreads();
     std::vector<std::vector<LoopPoint>> threadCands(static_cast<size_t>(numThreads));
-    #pragma omp parallel
+    #pragma omp parallel num_threads(numThreads)
     {
         auto& local = threadCands[static_cast<size_t>(omp_get_thread_num())];
         #pragma omp for schedule(dynamic, 32)
@@ -820,7 +827,7 @@ void LoopFinder::scoreCandidates(const std::vector<float>& chromaFlat, int numFr
     if (static_cast<int>(candidates.size()) > kCoarseTrigger && testOffsetFrames >= 16) {
         const int nCoarse = static_cast<int>(candidates.size());
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) num_threads(lfOmpThreads())
 #endif
         for (int idx = 0; idx < nCoarse; ++idx) {
             candidates[static_cast<size_t>(idx)].score =
@@ -836,7 +843,7 @@ void LoopFinder::scoreCandidates(const std::vector<float>& chromaFlat, int numFr
 
     const int numCand = static_cast<int>(candidates.size());
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) num_threads(lfOmpThreads())
 #endif
     for (int idx = 0; idx < numCand; ++idx) {
         candidates[static_cast<size_t>(idx)].score =
@@ -1033,7 +1040,7 @@ std::vector<LoopPoint> LoopFinder::analyzeImpl(const float* monoSignal, int sign
         };
 
 #ifdef _OPENMP
-        #pragma omp parallel
+        #pragma omp parallel num_threads(lfOmpThreads())
         {
             const int tid = omp_get_thread_num();
             const int nThreads = omp_get_num_threads();
@@ -1213,7 +1220,7 @@ std::vector<LoopPoint> LoopFinder::analyzeImpl(const float* monoSignal, int sign
         std::vector<double> frameEnergy(static_cast<size_t>(numFrames), 0.0);
 
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) num_threads(lfOmpThreads())
 #endif
         for (int t = 0; t < numFrames; ++t) {
             const float* spec = powerFlat.data() + static_cast<size_t>(t) * numFreqBins;
@@ -1303,7 +1310,7 @@ std::vector<LoopPoint> LoopFinder::analyzeImpl(const float* monoSignal, int sign
     const int numRefine = static_cast<int>(candidates.size());
     if (config.enableTransitionRefine && playbackInterleaved && playbackFrames >= 4) {
 #ifdef _OPENMP
-        #pragma omp parallel
+        #pragma omp parallel num_threads(lfOmpThreads())
         {
             RefineScratch scratch;
             #pragma omp for schedule(dynamic, 4)
@@ -1340,7 +1347,7 @@ std::vector<LoopPoint> LoopFinder::analyzeImpl(const float* monoSignal, int sign
         float playbackPeak = 0.0f;
         const int64_t totalScalars = playbackFrames * static_cast<int64_t>(playbackChannels);
 #ifdef _OPENMP
-        #pragma omp parallel
+        #pragma omp parallel num_threads(lfOmpThreads())
         {
             float localPeak = 0.0f;
             #pragma omp for schedule(static)

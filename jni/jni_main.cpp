@@ -69,6 +69,11 @@ Java_com_cpu_seamlessloopmobile_jni_NativeAudio_findLoopPoints(
     }
 
     jsize totalFloats = env->GetArrayLength(pcm);
+    if (totalFloats < 0 || (totalFloats % channels) != 0) {
+        jclass exClass = env->FindClass("java/lang/IllegalArgumentException");
+        if (exClass) env->ThrowNew(exClass, "pcm length must be a multiple of channels");
+        return nullptr;
+    }
     int64_t numFrames = static_cast<int64_t>(totalFloats) / static_cast<int64_t>(channels);
     if (numFrames <= 0) {
         return env->NewLongArray(0);

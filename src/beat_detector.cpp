@@ -7,6 +7,13 @@
 
 #ifdef _OPENMP
 #include <omp.h>
+static inline int lfBeatOmpThreads() {
+#ifdef __ANDROID__
+    return std::max(1, std::min(4, omp_get_max_threads()));
+#else
+    return std::max(1, omp_get_max_threads());
+#endif
+}
 #endif
 
 namespace loopfinder {
@@ -36,7 +43,7 @@ bool BeatDetector::detectFromPowerSpec(const float* powerSpec, int numFreqBins, 
     std::vector<float> flux(static_cast<size_t>(numFrames), 0.0f);
 
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for schedule(static) num_threads(lfBeatOmpThreads())
 #endif
     for (int t = 1; t < numFrames; ++t) {
         const float* prev = powerSpec + static_cast<size_t>(t - 1) * numFreqBins;
@@ -113,7 +120,7 @@ bool BeatDetector::detectFromFlux(const std::vector<float>& flux, int sampleRate
         const float* base = onsetEnv.data() + acfOffset;
 
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static) num_threads(lfBeatOmpThreads())
 #endif
         for (int idx = 0; idx < numLags; ++idx) {
             int lag = minLag + idx;

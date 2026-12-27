@@ -64,7 +64,7 @@ void printStats(const char* label, std::vector<double> values) {
 
 void usage() {
     std::cerr << "usage: loopfinder_bench <audio_file> [--warmup=N] [--iterations=N]"
-                 " [--top=N] [--grid=N] [--hpss] [--no-refine]"
+                 " [--pcm] [--top=N] [--grid=N] [--hpss] [--no-refine]"
                  " [--no-duration-priority]\n";
 }
 
@@ -79,6 +79,7 @@ int main(int argc, char** argv) {
     const std::string filepath = argv[1];
     int warmup = 1;
     int iterations = 5;
+    bool pcmMode = false;
     loopfinder::LoopFinder::Config config;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -93,7 +94,8 @@ int main(int argc, char** argv) {
             parseOption("--grid", config.candidateFrameStep)) {
             continue;
         }
-        if (arg == "--hpss") config.useHPSS = true;
+        if (arg == "--pcm") pcmMode = true;
+        else if (arg == "--hpss") config.useHPSS = true;
         else if (arg == "--no-refine") config.enableTransitionRefine = false;
         else if (arg == "--no-duration-priority") config.prioritizeDuration = false;
         else {
@@ -115,6 +117,52 @@ int main(int argc, char** argv) {
     bool haveReference = false;
     bool consistent = true;
     loopfinder::PCMData metadata;
+
+    if (pcmMode) {
+        loopfinder::AudioDecoder decoder;
+        if (!decoder.decode(filepath.c_str(), metadata)) {
+            std::cerr << "decode failed: " << filepath << '\n';
+            return 1;
+        }
+        // Keep only raw interleaved PCM, simulating Android findLoopPoints(pcm, ...)
+        metadata.samples.clear();
+        metadata.samples.shrink_to_fit();
+
+        for (int run = 0; run < warmup + iterations; ++run) {
+            RunResult current;
+            const auto analyzeStart = Clock::now();
+            current.points = loopfinder::LoopFinder().analyzePCM(
+                metadata.playbackSamples.data(), metadata.totalSamples,
+                metadata.sampleRate, metadata.numChannels, config);
+            const auto analyzeEnd = Clock::now();
+            current.analyzeMs = elapsedMs(analyzeStart, analyzeEnd);
+
+            if (run >= warmup) {
+                analyzeTimes.push_back(current.analyzeMs);
+                if (!haveReference) {
+                    reference = current.points;
+                    haveReference = true;
+                } else if (!sameResults(reference, current.points)) {
+                    consistent = false;
+                }
+                std::cout << "run " << (run - warmup + 1)
+                          << ": analyzePCM=" << current.analyzeMs
+                          << " ms, loops=" << current.points.size() << '\n';
+            }
+        }
+
+        std::cout << std::fixed << std::setprecision(3)
+                  << "audio: " << filepath << " (mode=pcm)\n"
+                  << "format: sampleRate=" << metadata.sampleRate
+                  << ", channels=" << metadata.numChannels
+                  << ", frames=" << metadata.totalSamples
+                  << ", warmup=" << warmup
+                  << ", iterations=" << iterations << '\n';
+        printStats("analyzePCM", analyzeTimes);
+        std::cout << "result consistency (exact, same process): "
+                  << (consistent ? "PASS" : "FAIL") << '\n';
+        return consistent ? 0 : 2;
+    }
 
     for (int run = 0; run < warmup + iterations; ++run) {
         RunResult current;
